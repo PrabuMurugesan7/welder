@@ -100,6 +100,7 @@ add_library(strata_core STATIC
   src/nodes/PsychicNodes.cpp
   src/nodes/CreativeNodes.cpp
   src/nodes/CGNodes.cpp
+  src/nodes/RelightNode.cpp
   src/nodes/GroupNodes.cpp
   src/nodes/Cryptomatte.cpp
   src/nodes/NodeUtils.cpp

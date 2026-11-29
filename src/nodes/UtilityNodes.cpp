@@ -306,6 +306,7 @@ void registerMarkupNode();
 void registerBlenderNodes();
 void registerCreativeNodes();
 void registerCGNodes();
+void registerRelightNode();
 void registerDeepNodes();
 void registerGroupNodes();
 void registerCryptomatteNode();
@@ -372,6 +373,7 @@ void registerBuiltinNodes() {
     registerBlenderNodes();
     registerCreativeNodes();
     registerCGNodes();
+    registerRelightNode();
     registerDeepNodes();
     registerGroupNodes();
     registerCryptomatteNode();

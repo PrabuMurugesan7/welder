@@ -257,6 +257,49 @@ int main(int argc, char** argv) {
         CHECK(err.find("rate limit") != std::string::npos);
         CHECK(!update::parseReleases("<html>", rels, &err));
     });
+    test("Relight: lights a surface from its normals and position passes", [] {
+        // a 3x1 strip of a flat surface at z = 0 facing +Z (N = 0,0,1), P = x,0,0; albedo 0.5
+        auto img = std::make_shared<Image>(Box(0, 0, 3, 1), ChannelSet{"R", "G", "B", "A", "N.R", "N.G", "N.B", "P.R", "P.G", "P.B"});
+        for (int x = 0; x < 3; ++x) {
+            float* p = img->px(x, 0);
+            p[0] = p[1] = p[2] = 0.5f; p[3] = 1;
+            p[4] = 0; p[5] = 0; p[6] = 1;
+            p[7] = (float)x; p[8] = 0; p[9] = 0;
+        }
+        const std::string dir = (std::filesystem::temp_directory_path() / "strata_relight").string();
+        std::filesystem::create_directories(dir);
+        Format f; f.width = 3; f.height = 1;
+        ExrWriteOptions eo; eo.type = ExrPixelType::Float;
+        writeExr(dir + "/np.exr", *img, f, eo);
+        auto make = [&](json params) {
+            json j = {{"strata", 1}, {"format", {{"width", 3}, {"height", 1}}}, {"frame_range", {1, 1}},
+                      {"nodes", json::array({{{"name", "R"}, {"type", "Read"}, {"params", {{"file", dir + "/np.exr"}, {"raw", true}}}},
+                                             {{"name", "L"}, {"type", "Relight"}, {"inputs", {"R"}}, {"params", params}}})}};
+            return Comp::fromJson(j, dir);
+        };
+        // light only: a point light 2 units straight above pixel 0, intensity 4, quadratic falloff,
+        // no specular: pixel 0 gets 4 / 2^2 * (N.L = 1) = 1
+        auto c = make({{"output", "light only"}, {"light1_position", {0, 0, 2}}, {"light1_intensity", 4}, {"light1_specular", 0}});
+        auto out = render(*c, "L");
+        CHECK_NEAR(px(out, 0, 0, "R"), 1.0, 1e-4);
+        // pixel 1 (x = 1): distance sqrt(5), N.L = 2/sqrt(5): 4/5 * 2/sqrt(5)
+        CHECK_NEAR(px(out, 1, 0, "G"), 4.0 / 5.0 * 2.0 / std::sqrt(5.0), 1e-4);
+        CHECK(px(out, 2, 0, "B") < px(out, 1, 0, "B"));  // further away: darker
+        // add: the image plus albedo x light
+        c = make({{"output", "add"}, {"light1_position", {0, 0, 2}}, {"light1_intensity", 4}, {"light1_specular", 0}});
+        CHECK_NEAR(px(render(*c, "L"), 0, 0, "R"), 0.5 + 0.5 * 1.0, 1e-4);
+        // a directional light from behind the surface lights nothing
+        c = make({{"output", "light only"}, {"light1_type", "directional"}, {"light1_direction", {0, 0, 1}}});
+        CHECK_NEAR(px(render(*c, "L"), 1, 0, "R"), 0.0, 1e-6);
+        // specular: the camera straight above pixel 0 and the light there too gives a highlight
+        c = make({{"output", "light only"}, {"light1_position", {0, 0, 2}}, {"light1_intensity", 4}, {"light1_specular", 1}, {"camera", {0, 0, 2}}});
+        CHECK_NEAR(px(render(*c, "L"), 0, 0, "R"), 2.0, 1e-3);  // diffuse 1 + specular 1
+        // a missing pass is a clear error
+        c = make({{"normal", "nrm"}});
+        bool threw = false;
+        try { render(*c, "L"); } catch (const std::exception& e) { threw = std::string(e.what()).find("no normals layer") != std::string::npos; }
+        CHECK(threw);
+    });
     test("referenced groups: publish versions, follow latest, pin a version, keep the artist's values", [] {
         namespace fs = std::filesystem;
         const fs::path dir = fs::temp_directory_path() / "strata_refgroups";

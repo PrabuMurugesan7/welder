@@ -2172,6 +2172,43 @@ std::vector<NodeDef> build() {
         k.insert(k.end(), extra.begin(), extra.end());
         return k;
     };
+    d.push_back({"Relight", "3D",
+                 withMask({S("normal", "normals layer", "N"), S("position", "position layer", "P"),
+                  S("albedo", "albedo layer", ""),
+                  C("output", "output", "add", {"add", "multiply albedo", "light only"}),
+                  XYZ("camera", "camera position", json::array({0, 0, 5}), -1000, 1000),
+                  F("ambient", "ambient", 0, 0, 1), B("flip_normals", "flip normals", false),
+                  Div("Light 1"), B("light1", "on", true),
+                  When(C("light1_type", "type", "point", {"point", "directional"}), "light1=true"),
+                  When(XYZ("light1_position", "position", json::array({0, 2, 2}), -100, 100), "light1_type=point"),
+                  When(XYZ("light1_direction", "direction", json::array({0, -1, -1}), -1, 1), "light1_type=directional"),
+                  When(Col("light1_color", "colour", 1), "light1=true"),
+                  When(F("light1_intensity", "intensity", 4, 0, 50), "light1=true"),
+                  When(C("light1_falloff", "falloff", "quadratic", {"none", "linear", "quadratic"}), "light1_type=point"),
+                  When(F("light1_specular", "specular", 0.5, 0, 4), "light1=true"),
+                  When(F("light1_shininess", "shininess", 32, 1, 512), "light1=true"),
+                  Div("Light 2"), B("light2", "on", false),
+                  When(C("light2_type", "type", "point", {"point", "directional"}), "light2=true"),
+                  When(XYZ("light2_position", "position", json::array({-2, 1, 2}), -100, 100), "light2_type=point"),
+                  When(XYZ("light2_direction", "direction", json::array({0, -1, -1}), -1, 1), "light2_type=directional"),
+                  When(Col("light2_color", "colour", 1), "light2=true"),
+                  When(F("light2_intensity", "intensity", 2, 0, 50), "light2=true"),
+                  When(C("light2_falloff", "falloff", "quadratic", {"none", "linear", "quadratic"}), "light2_type=point"),
+                  When(F("light2_specular", "specular", 0.5, 0, 4), "light2=true"),
+                  When(F("light2_shininess", "shininess", 32, 1, 512), "light2=true"),
+                  Div("Light 3"), B("light3", "on", false),
+                  When(C("light3_type", "type", "point", {"point", "directional"}), "light3=true"),
+                  When(XYZ("light3_position", "position", json::array({2, 1, -1}), -100, 100), "light3_type=point"),
+                  When(XYZ("light3_direction", "direction", json::array({0, -1, -1}), -1, 1), "light3_type=directional"),
+                  When(Col("light3_color", "colour", 1), "light3=true"),
+                  When(F("light3_intensity", "intensity", 2, 0, 50), "light3=true"),
+                  When(C("light3_falloff", "falloff", "quadratic", {"none", "linear", "quadratic"}), "light3_type=point"),
+                  When(F("light3_specular", "specular", 0.5, 0, 4), "light3=true"),
+                  When(F("light3_shininess", "shininess", 32, 1, 512), "light3=true")}),
+                 "Lights a CG render again from its normals (N) and position (P) passes: up to three point or "
+                 "directional lights, diffuse and specular, seen from the camera position. 'add' adds the light to "
+                 "the image, 'multiply albedo' relights an albedo pass (empty: the image's rgb), 'light only' gives "
+                 "the light alone to grade and merge."});
     d.push_back({"Axis", "3D", xform({}), "A transform to parent cameras, geometry and other axes to (their axis input)."});
     d.push_back({"Card", "3D", xform({Div("Card"), I("rows", "rows", 4, 1, 64), I("columns", "columns", 4, 1, 64),
                                       B("image_aspect", "image aspect", true)}),
