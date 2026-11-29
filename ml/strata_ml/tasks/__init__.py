@@ -51,6 +51,8 @@ def registry():
         "nerf_render": _lazy("nerf", "render"),
         "imagegen": _lazy("imagegen", "run"),
         "corridorkey": _lazy("corridorkey", "run"),
+        "learnfix_train": _lazy("learnfix", "train"),
+        "learnfix_apply": _lazy("learnfix", "apply"),
     }
 
 

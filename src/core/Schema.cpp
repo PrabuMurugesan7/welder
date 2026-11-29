@@ -2718,6 +2718,19 @@ std::vector<NodeDef> build() {
                          F("haperture", "film back (mm)", 24.576, 1, 50)}),
                  "MapAnything: cameras, depth and a point cloud from the frames in one pass, no training "
                  "(a generalizable model). Use it as a camera, or to start GaussianSplat / NeRF."});
+    d.push_back({"LearnFix", "AI",
+                 frames({Tip(S("training_frames", "training frames", ""),
+                             "The frames you fixed by hand in the fixed input, e.g. 1001,1040,1090 or 1001-1005. A handful of "
+                             "different-looking frames teaches more than many similar ones"),
+                         Tip(I("steps", "training steps", 1500, 100, 50000), "More steps learn finer detail and take longer"),
+                         Tip(C("size", "model size", "medium", {"small", "medium", "large"}), "Bigger learns harder fixes, slower"),
+                         Tip(I("crop", "crop size", 128, 32, 512), "The size of the pieces it learns from: bigger for fixes that need more surroundings"),
+                         I("batch", "batch", 8, 1, 64), F("lr", "learning rate", 0.001, 0.00001, 0.01), I("seed", "seed", 1, 0, 100000),
+                         Tip(I("tile", "apply tile size", 512, 128, 2048), "Apply works in tiles of this size: smaller uses less GPU memory"),
+                         C("view", "show", "result", {"result", "training check", "source"})}),
+                 "Learns a fix from a few frames you did by hand (src -> fixed: paint, a removal, a grade) and applies it to every "
+                 "frame. List the fixed frames, press Train, check them ('training check'), then Apply. The mask input limits "
+                 "where it learns and applies the fix."});
     d.push_back({"NeRF", "AI",
                  frames({C("init", "cameras from", "camera input", {"camera input", "MapAnything"}),
                          I("iterations", "iterations", 10000, 500, 100000), I("batch_rays", "rays per step", 4096, 256, 65536),

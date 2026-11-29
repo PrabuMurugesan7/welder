@@ -427,6 +427,9 @@ if(Python3_FOUND)
   add_test(NAME ml_worker
            COMMAND ${Python3_EXECUTABLE} -m unittest tests/test_ml_worker.py
            WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
+  add_test(NAME ml_learnfix
+           COMMAND ${Python3_EXECUTABLE} -m unittest tests/test_ml_learnfix.py
+           WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
   add_test(NAME ml_imagegen
            COMMAND ${Python3_EXECUTABLE} -m unittest tests/test_ml_imagegen.py
            WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})

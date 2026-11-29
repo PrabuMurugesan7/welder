@@ -257,6 +257,32 @@ int main(int argc, char** argv) {
         CHECK(err.find("rate limit") != std::string::npos);
         CHECK(!update::parseReleases("<html>", rels, &err));
     });
+    test("LearnFix: training frames, jobs and errors", [] {
+        json j = {{"strata", 1}, {"format", {{"width", 8}, {"height", 8}}}, {"frame_range", {1001, 1100}},
+                  {"nodes", json::array({{{"name", "Plate"}, {"type", "Constant"}, {"params", {{"color", {0.2, 0.3, 0.4, 1}}, {"format", {8, 8}}}}},
+                                         {{"name", "Paint"}, {"type", "Grade"}, {"inputs", {"Plate"}}}, 
+                                         {{"name", "LF"}, {"type", "LearnFix"}, {"inputs", {"Plate", "Paint"}}}})}};
+        auto c = Comp::fromJson(j, std::filesystem::temp_directory_path());
+        auto* lf = dynamic_cast<mlnodes::MLNode*>(c->find("LF"));
+        CHECK(lf != nullptr);
+        if (!lf) return;
+        Engine e;
+        auto s = lf->spec("main", e);
+        CHECK(s.task == "learnfix_train" && s.error.find("training frames") != std::string::npos);  // none listed yet
+        lf->params.data["training_frames"] = "1040, 1001-1003, 1040";
+        s = lf->spec("main", e);
+        CHECK(s.error.empty());
+        CHECK(s.first == 1001 && s.last == 1040);
+        CHECK(s.inputs.size() == 3 && (s.inputs[0].frames == std::vector<int>{1001, 1002, 1003, 1040}));
+        CHECK(s.inputs[1].name == "fixed" && s.inputs[1].required && !s.inputs[2].required);
+        CHECK(s.params.value("steps", 0) == 1500);
+        auto ap = lf->spec("apply", e);
+        CHECK(ap.task == "learnfix_apply" && ap.error.find("train it first") != std::string::npos);
+        c->setInput(c->find("LF"), 1, nullptr);
+        CHECK(lf->spec("main", e).error.find("connect the hand-fixed") != std::string::npos);
+        // before any training it shows the plate
+        CHECK_NEAR(px(render(*c, "LF", 1001), 2, 2, "B"), 0.4, 1e-6);
+    });
     test("Relight: lights a surface from its normals and position passes", [] {
         // a 3x1 strip of a flat surface at z = 0 facing +Z (N = 0,0,1), P = x,0,0; albedo 0.5
         auto img = std::make_shared<Image>(Box(0, 0, 3, 1), ChannelSet{"R", "G", "B", "A", "N.R", "N.G", "N.B", "P.R", "P.G", "P.B"});
