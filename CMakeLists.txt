@@ -79,6 +79,7 @@ add_library(strata_core STATIC
   src/core/Expr.cpp
   src/core/NkExport.cpp
   src/core/Comp.cpp
+  src/core/Reference.cpp
   src/core/NetPath.cpp
   src/io/ExrIO.cpp
   src/io/ImageIO.cpp

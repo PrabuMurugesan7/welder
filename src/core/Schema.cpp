@@ -2693,7 +2693,13 @@ std::vector<NodeDef> build() {
                  "(or the refined camera)."});
     // ---------------------------------------------------------------- Other
     d.push_back({"Dot", "Other", {}, ""});
-    d.push_back({"Group", "Other", {},
+    d.push_back({"Group", "Other",
+                 {Div("Reference"),
+                  File("ref_file", "reference file"),
+                  Width(S("ref_version", "version", "latest"), 70),
+                  Same(Btn("ref_reload", "Reload", "Load this version of the reference file again")),
+                  Btn("ref_publish", "Publish New Version", "Save the group's contents as the next version of the reference file"),
+                  Same(Btn("ref_local", "Make Local", "Keep the contents and stop following the reference file"))},
                  "A group of nodes (Ctrl+G groups the selection, Ctrl+Enter opens it). Its own knobs, added below, "
                  "are read inside with expressions such as parent.size."});
     d.push_back({"Input", "Other", {I("number", "input number", 0, 0, 9)}, "Inside a group: the group's input."});

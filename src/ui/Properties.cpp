@@ -1,3 +1,4 @@
+#include "core/Reference.h"
 #include "io/MovieIO.h"
 #include "core/ScriptApi.h"
 // Properties bin: a stack of node panels (most recent on top), as is standard.
@@ -4129,6 +4130,32 @@ void buttonAction(Ctx& c, const std::string& action) {
         TrackStatus ts = c.app.trackStatus();
         if (ts.running && ts.node == c.node->name) c.app.stopTracking();
         else c.app.startStabilizing(c.node->name);
+        return;
+    }
+    if (action == "ref_reload" || action == "ref_publish" || action == "ref_local") {  // referenced groups (core/Reference.h)
+        const std::string name = c.node->name;
+        App* app = &c.app;
+        c.app.checkpoint();
+        c.app.edit([name, action, app](Comp& comp) {
+            Node* g = comp.find(name);
+            if (!g) return;
+            std::string err, path;
+            int version = 0;
+            if (action == "ref_reload") {
+                if (refs::reload(comp, g, &err))
+                    app->message(name + ": loaded " + g->params.str("ref_loaded_file") + " (version " + std::to_string((int)g->params.num("ref_loaded", 0)) + ")");
+                else app->message(name + ": " + err);
+            } else if (action == "ref_publish") {
+                if (refs::publish(comp, g, &path, &version, &err))
+                    app->message(name + ": published version " + std::to_string(version) + " to " + path);
+                else app->message(name + ": " + err);
+            } else {
+                refs::makeLocal(g);
+                app->message(name + ": now local (no longer follows a reference file)");
+            }
+        });
+        c.app.clearCaches();
+        c.app.requestView();
         return;
     }
     if (action == "write_render") {  // the classic Render dialog, for this Write

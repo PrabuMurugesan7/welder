@@ -1,5 +1,6 @@
 #include <map>
 #include "Comp.h"
+#include "Reference.h"
 #include "NetPath.h"
 
 #include <algorithm>
@@ -65,6 +66,7 @@ std::unique_ptr<Comp> Comp::loadFile(const std::filesystem::path& p) {
     }
     auto c = fromJson(j, std::filesystem::path(absolutePath(p.string())).parent_path());
     c->scriptPath = absolutePath(p.string());
+    refs::reloadAll(*c);  // referenced groups: their contents from the shared file's version
     return c;
 }
 

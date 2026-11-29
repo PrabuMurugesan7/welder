@@ -15,6 +15,7 @@
 #include <vector>
 
 #include "core/Comp.h"
+#include "core/Reference.h"
 #include "core/Studio.h"
 #include "core/DiskCache.h"
 #include "core/Expr.h"
@@ -255,6 +256,75 @@ int main(int argc, char** argv) {
         CHECK(!update::parseReleases(R"({"message": "API rate limit exceeded"})", rels, &err));
         CHECK(err.find("rate limit") != std::string::npos);
         CHECK(!update::parseReleases("<html>", rels, &err));
+    });
+    test("referenced groups: publish versions, follow latest, pin a version, keep the artist's values", [] {
+        namespace fs = std::filesystem;
+        const fs::path dir = fs::temp_directory_path() / "strata_refgroups";
+        fs::remove_all(dir);
+        fs::create_directories(dir / "tools");
+        const std::string pattern = (dir / "tools" / "Warm_v###.sgizmo").string();
+        // a tool: Group(Input -> Grade -> Output) with a knob of its own (strength) that the Grade reads
+        auto shot = [&](double multiply, double strength) {
+            json j = {{"strata", 1}, {"format", {{"width", 4}, {"height", 4}}}, {"frame_range", {1, 1}},
+                      {"nodes", json::array({
+                          {{"name", "C"}, {"type", "Constant"}, {"params", {{"color", {0.5, 0.5, 0.5, 1}}, {"format", {4, 4}}}}},
+                          {{"name", "Warm"}, {"type", "Group"}, {"inputs", {"C"}},
+                           {"params", {{"knobs", json::array({{{"name", "strength"}, {"type", "float"}, {"default", 1.0}}})}, {"strength", strength},
+                                       {"ref_file", pattern}}}},
+                          {{"name", "In"}, {"type", "Input"}, {"group", "Warm"}},
+                          {{"name", "G"}, {"type", "Grade"}, {"group", "Warm"}, {"inputs", {"In"}},
+                           {"params", {{"multiply", multiply}}}},
+                          {{"name", "Out"}, {"type", "Output"}, {"group", "Warm"}, {"inputs", {"G"}}}})}};
+            return Comp::fromJson(j, dir);
+        };
+        // publish v1 (multiply 2) and v2 (multiply 3)
+        auto a = shot(2, 1);
+        std::string path, err;
+        int version = 0;
+        CHECK(refs::publish(*a, a->find("Warm"), &path, &version, &err));
+        CHECK(version == 1 && fs::exists(dir / "tools" / "Warm_v001.sgizmo"));
+        a->find("G")->params.data["multiply"] = 3.0;
+        CHECK(refs::publish(*a, a->find("Warm"), &path, &version, &err));
+        CHECK(version == 2 && path == (dir / "tools" / "Warm_v002.sgizmo").string());
+        CHECK((refs::versionsOnDisk(pattern) == std::vector<int>{1, 2}));
+        CHECK(refs::resolveFile(pattern, "latest", &version, &err).find("Warm_v002") != std::string::npos && version == 2);
+        CHECK(refs::resolveFile(pattern, "7", &version, &err).empty() && err.find("doesn't exist") != std::string::npos);
+
+        // another shot: old contents (multiply 1) and the artist's strength 0.25, following latest
+        auto b = shot(1, 0.25);
+        {
+            std::ofstream f(dir / "shot.weld");
+            f << b->toJson().dump(1);
+        }
+        auto opened = Comp::loadFile(dir / "shot.weld");  // opening it reloads linked groups
+        Node* g = opened->find("Warm");
+        CHECK(g && g->params.num("ref_loaded", 0) == 2);
+        CHECK(g && g->params.num("strength", 0) == 0.25);  // the artist's value is kept
+        auto members = refs::contents(*opened, g);
+        CHECK(members.size() == 3);
+        Node* grade = nullptr;
+        for (Node* m : members) if (m->type == "Grade") grade = m;
+        CHECK(grade && grade->params.num("multiply", 0) == 3);
+        CHECK_NEAR(px(render(*opened, "Warm"), 1, 1, "R"), 1.5, 1e-5);  // 0.5 x 3: version 2's grade renders
+        // pin version 1
+        g->params.data["ref_version"] = "1";
+        CHECK(refs::reload(*opened, g, &err));
+        CHECK(g->params.num("ref_loaded", 0) == 1);
+        CHECK_NEAR(px(render(*opened, "Warm"), 1, 1, "R"), 1.0, 1e-5);
+        CHECK(refs::contents(*opened, g).size() == 3);  // replaced, not added to
+        // a missing file: the saved copy stays, with a warning
+        g->params.data["ref_file"] = (dir / "nowhere" / "Gone_v###.sgizmo").string();
+        {
+            std::ofstream f(dir / "shot2.weld");
+            f << opened->toJson().dump(1);
+        }
+        auto offline = Comp::loadFile(dir / "shot2.weld");
+        CHECK(!offline->warnings.empty() && offline->warnings.back().find("kept the saved copy") != std::string::npos);
+        CHECK_NEAR(px(render(*offline, "Warm"), 1, 1, "R"), 1.0, 1e-5);
+        // make local: no longer follows the file
+        refs::makeLocal(offline->find("Warm"));
+        CHECK(offline->find("Warm")->params.str("ref_file").empty());
+        fs::remove_all(dir);
     });
     test("update check and bug reports use this build's repository (WELDER_GITHUB_REPO)", [] {
         const std::string repo = update::kRepo;
