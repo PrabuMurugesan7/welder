@@ -2582,7 +2582,7 @@ void knobBody(Ctx& c, const KnobDef& k) {
                            : c.node->type == "OCIOFileTransform"
                                ? std::vector<std::string>{".cube", ".3dl", ".csp", ".spi1d", ".spi3d", ".spimtx", ".cc",
                                                           ".ccc", ".cdl", ".clf", ".ctf", ".lut", ".itx", ".look", ".mga", ".vf"}
-                               : std::vector<std::string>{".exr", ".dpx", ".tif", ".tiff", ".png", ".jpg", ".jpeg", ".tga", ".bmp", ".hdr",
+                               : std::vector<std::string>{".exr", ".dpx", ".cin", ".tif", ".tiff", ".png", ".jpg", ".jpeg", ".tga", ".bmp", ".hdr",
                                                           ".mov", ".mp4", ".mkv", ".avi", ".mxf", ".m4v", ".webm", ".mts"},
                            [app, name, key](const std::string& path) {
                                app->checkpoint();
@@ -4193,7 +4193,7 @@ void drawKnobs(Ctx& c, const NodeDef& def, const std::string& tab) {
         auto optionLabel=[&](const std::string& name,const std::string& value){
             if(name=="file_type" && (value=="mp4" || value=="avi" || value=="mkv"))return std::string("mov");
             if(name=="datatype")return value=="float"?std::string("32 bit float"):std::string("16 bit half");
-            if(name=="bit_depth")return (value=="default"?(ext=="png"?"8":ext=="dpx"?"10":"16"):value)+(value=="32 float"?"":" bit");
+            if(name=="bit_depth")return (value=="default"?(ext=="png"?"8":ext=="dpx" || ext=="cin"?"10":"16"):value)+(value=="32 float"?"":" bit");
             if(name=="compression"){static const std::map<std::string,std::string> labels={{"none","none"},{"zips","Zip (1 scanline)"},{"zip","Zip (16 scanlines)"},{"piz","PIZ Wavelet (32 scanlines)"},{"rle","RLE"},{"b44","B44"},{"b44a","B44A"},{"dwaa","DWAA"},{"dwab","DWAB"},{"pxr24","PXR24"}};if(labels.count(value))return labels.at(value);}
             if(name=="metadata"){static const std::map<std::string,std::string> labels={{"none","no metadata"},{"default","default metadata"},{"default and exr","default metadata and exr/*"},{"all except input","all metadata except input/*"},{"all","all metadata"},{"timecode only","timecode only"}};if(labels.count(value))return labels.at(value);}
             if(name=="interleave")return value=="all"?std::string("channels, layers and views"):value=="views"?std::string("channels and layers"):std::string("channels");
@@ -4228,7 +4228,7 @@ void drawKnobs(Ctx& c, const NodeDef& def, const std::string& tab) {
             if(k.type==Knob::Choice){
                 ImGui::PushID(name);label(k);const auto raw=getString(c.node,k.name,k.def.is_string()?k.def.get<std::string>():"");
                 std::vector<std::pair<std::string,std::string>> options;for(const auto& v:k.options)options.emplace_back(v,optionLabel(name,v));
-                combo("##choice",optionLabel(name,raw),k.width>0?k.width:140,options,[&](const std::string& value){set(name,value);},[&](const std::string& value){return k.name!="file_type" || value.empty() || value=="null" || value=="exr" || value=="dpx" || value=="hdr" || value=="jpeg" || value=="mov" || value=="mp4" || value=="mxf" || value=="png" || value=="targa" || value=="tiff" || value=="bmp" || value=="mkv" || value=="avi";});
+                combo("##choice",optionLabel(name,raw),k.width>0?k.width:140,options,[&](const std::string& value){set(name,value);},[&](const std::string& value){return k.name!="file_type" || value.empty() || value=="null" || value=="exr" || value=="dpx" || value=="cin" || value=="hdr" || value=="jpeg" || value=="mov" || value=="mp4" || value=="mxf" || value=="png" || value=="targa" || value=="tiff" || value=="bmp" || value=="mkv" || value=="avi";});
                 ImGui::PopID();return;
             }
             knob(c,k);
@@ -4259,6 +4259,9 @@ void drawKnobs(Ctx& c, const NodeDef& def, const std::string& tab) {
             kit::rowLabel("data type");std::vector<std::pair<std::string,std::string>> opts={{"8","8 bit"},{"16","16 bit"}};const std::string v=c.node->params.str("bit_depth","default")=="16"?"16":"8";combo("##pngDepth",v+" bit",65,opts,[&](const std::string& value){set("bit_depth",value);},[](const std::string&){return true;});
         }else if(ext=="jpeg"){
             section("JPEG Options");draw("jpeg_quality",nullptr,72);draw("jpeg_subsampling",nullptr,65);
+        }else if(ext=="cin"){
+            section("Cineon Options");draw("bit_depth","datatype",65);
+            ImGui::TextDisabled("Cineon has no alpha: RGB only, 10-bit log by default.");
         }else if(ext=="dpx"){
             section("DPX Options");draw("bit_depth","datatype",65);draw("dpx_fill",nullptr,0,true);draw("dpx_big_endian",nullptr,0,true);draw("dpx_transfer",nullptr,165);
         }else if(isMovieOutput){
@@ -4287,7 +4290,7 @@ void drawKnobs(Ctx& c, const NodeDef& def, const std::string& tab) {
         section("Output Transform");ImGui::BeginDisabled(c.node->params.flag("aces_compliant",false));draw("premultiplied");draw("raw",nullptr,0,true);ImGui::EndDisabled();
         {
             kit::rowLabel("output transform");const std::string cfg=color::configOf(c.node->comp),value=c.node->params.str("colorspace","default");
-            const std::string defSpace=ext=="exr" || ext=="hdr"?"linear":isMovieOutput?"Gamma2.2":ext=="dpx"?"Cineon":"sRGB";
+            const std::string defSpace=ext=="exr" || ext=="hdr"?"linear":isMovieOutput?"Gamma2.2":ext=="dpx" || ext=="cin"?"Cineon":"sRGB";
             std::vector<std::pair<std::string,std::string>> spaces={{"default","default ("+defSpace+")"},{"linear","linear"},{"sRGB","sRGB"},{"rec709","rec709"},{"Cineon","Cineon"},{"Gamma1.8","Gamma1.8"},{"Gamma2.2","Gamma2.2"},{"Gamma2.4","Gamma2.4"},{"Gamma2.6","Gamma2.6"},{"Panalog","Panalog"},{"REDLog","REDLog"},{"ViperLog","ViperLog"},{"AlexaV3LogC","AlexaV3LogC"},{"PLogLin","PLogLin"},{"SLog","SLog"},{"SLog1","SLog1"},{"SLog2","SLog2"},{"SLog3","SLog3"},{"CLog","CLog"},{"Log3G10","Log3G10"},{"Log3G12","Log3G12"},{"HybridLogGamma","HybridLogGamma"},{"Protune","Protune"},{"BT1886","BT1886"},{"st2084","st2084"},{"Blackmagic Film Generation 5","Blackmagic Film Generation 5"},{"ARRILogC4","ARRILogC4"}};
             for(const auto& space:color::spaces(cfg))if(std::none_of(spaces.begin(),spaces.end(),[&](const auto& p){return p.first==space.name;}))spaces.emplace_back(space.name,space.name);
             combo("##writeTransform",value=="default"?spaces[0].second:value,198,spaces,[&](const std::string& v){set("colorspace",v);},[&](const std::string& v){return v=="default" || !color::canonical(cfg,v).empty();});

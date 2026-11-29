@@ -256,6 +256,13 @@ int main(int argc, char** argv) {
         CHECK(err.find("rate limit") != std::string::npos);
         CHECK(!update::parseReleases("<html>", rels, &err));
     });
+    test("update check and bug reports use this build's repository (WELDER_GITHUB_REPO)", [] {
+        const std::string repo = update::kRepo;
+        CHECK(repo.find('/') != std::string::npos && repo.find("weldereffects") == std::string::npos);
+        CHECK(std::string(update::kReleasesApi) == "https://api.github.com/repos/" + repo + "/releases?per_page=10");
+        CHECK(std::string(update::kReleasesPage) == "https://github.com/" + repo + "/releases");
+        CHECK(std::string(update::kNewIssuePage) == "https://github.com/" + repo + "/issues/new/choose");
+    });
 #ifndef _WIN32
     test("update check: the checker fetches the list with curl (issue #85)", [] {
         if (Process::findInPath("curl").empty()) {
@@ -7583,6 +7590,67 @@ Connections:  {
                 CHECK(e <= 0.5 / ((1 << bits) - 1) + 1e-6);
                 if (e > 0.5 / ((1 << bits) - 1) + 1e-6) std::printf("    DPX n=%d %d-bit: error %g\n", n, bits, e);
             }
+        // Cineon: 10-bit filled words (the usual film scan), 8 and 16-bit; RGB and grey; alpha dropped
+        for (int n : {1, 3, 4})
+            for (int bits : {8, 10, 16}) {
+                auto r = make(37, 23, n, 9);
+                std::string p = (dir / ("c" + std::to_string(n) + "_" + std::to_string(bits) + ".cin")).string();
+                raster::writeCineon(p, r, bits);
+                const auto bytes = raster::readFile(p);
+                CHECK(bytes.size() > 2048 && bytes[0] == 0x80 && bytes[1] == 0x2a && bytes[2] == 0x5f && bytes[3] == 0xd7);
+                auto b = raster::readCineon(p);
+                const int want = n >= 3 ? 3 : 1;
+                CHECK(b.n == want && b.w == r.w && b.h == r.h && b.bits == bits && !b.isFloat);
+                double e = 0;
+                if (b.n == want && b.w == r.w && b.h == r.h)
+                    for (int y = 0; y < r.h; ++y)
+                        for (int x = 0; x < r.w; ++x)
+                            for (int c = 0; c < want; ++c) e = std::max(e, (double)std::fabs(b.at(x, y)[c] - r.at(x, y)[c]));
+                else e = 1e9;
+                CHECK(e <= 0.5 / ((1 << bits) - 1) + 1e-6);
+                if (e > 0.5 / ((1 << bits) - 1) + 1e-6) std::printf("    Cineon n=%d %d-bit: error %g\n", n, bits, e);
+                CHECK(!raster::isFloatFile(p));
+            }
+        {  // a little-endian, tightly packed 10-bit file (as some scanners write), bottom-to-top
+            raster::Raster r = make(5, 2, 3, 3);
+            std::vector<unsigned char> d(1024 + 64, 0);
+            auto p32 = [&](size_t o, uint32_t v) { for (int i = 0; i < 4; ++i) d[o + i] = (unsigned char)(v >> (8 * i)); };
+            d[0] = 0xd7; d[1] = 0x5f; d[2] = 0x2a; d[3] = 0x80;
+            p32(4, 1024);
+            d[192] = 2;  // bottom to top
+            d[193] = 3;
+            for (int c = 0; c < 3; ++c) { d[196 + 28 * c + 2] = 10; p32(196 + 28 * c + 4, 5); p32(196 + 28 * c + 8, 2); }
+            d[681] = 0;  // tightly packed
+            size_t off = 1024;
+            for (int y = 1; y >= 0; --y) {  // file rows bottom first
+                uint64_t acc = 0; int have = 0;
+                for (int x = 0; x < 5; ++x)
+                    for (int c = 0; c < 3; ++c) {
+                        acc = acc << 10 | (uint32_t)std::lround(r.at(x, y)[c] * 1023); have += 10;
+                        if (have >= 32) { have -= 32; p32(off, (uint32_t)(acc >> have)); off += 4; acc &= (uint64_t(1) << have) - 1; }
+                    }
+                if (have) { p32(off, (uint32_t)(acc << (32 - have))); off += 4; }
+            }
+            d.resize(off);
+            std::string p = (dir / "le_packed.cin").string();
+            raster::writeFile(p, d);
+            auto b = raster::readCineon(p);
+            double e = 0;
+            for (size_t i = 0; i < r.px.size(); ++i) e = std::max(e, (double)std::fabs(b.px[i] - r.px[i]));
+            CHECK(b.w == 5 && b.h == 2 && b.n == 3 && e <= 0.5 / 1023 + 1e-6);
+        }
+        {  // through writeImage / readImage with the Read's default Cineon colour space left to the caller
+            raster::Raster r = make(9, 4, 3, 5);
+            std::string p = (dir / "img_any.cin").string();
+            raster::writeCineon(p, r);
+            CHECK(isSupportedImagePath(p) && defaultBitDepth(p) == 10);
+            bool threw = false;
+            try { raster::readCineon((dir / "le_packed.cin").string() + ".missing"); } catch (const std::exception&) { threw = true; }
+            CHECK(threw);
+            threw = false;
+            try { raster::readCineon((dir / "t3_10.dpx").string()); } catch (const std::exception&) { threw = true; }  // not a Cineon file
+            CHECK(threw);
+        }
         // TIFF: every bit depth and compression; a large noisy one makes LZW reset its table
         for (int n : {1, 3, 4})
             for (int bits : {8, 16, 32})

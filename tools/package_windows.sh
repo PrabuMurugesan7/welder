@@ -103,7 +103,8 @@ mkdir -p "$STAGE/examples/nk"
 cp "$ROOT"/examples/*.weld "$STAGE/examples/"
 cp "$ROOT"/examples/nk/*.nk "$STAGE/examples/nk/"
 python3 "$ROOT/tools/nk2strata.py" "$STAGE/examples/nk/shot010_comp_v003.nk" -q   # pre-translated copy
-sed "s/@VERSION@/$VERSION/g" "$ROOT/tools/windows/README-WINDOWS.txt" > "$STAGE/README-WINDOWS.txt"
+REPO=$(grep -oP '^WELDER_GITHUB_REPO:STRING=\K.*' "$BUILD/CMakeCache.txt" || echo anishsreedhar/welder)
+sed -e "s/@VERSION@/$VERSION/g" -e "s#@REPO@#$REPO#g" "$ROOT/tools/windows/README-WINDOWS.txt" > "$STAGE/README-WINDOWS.txt"
 python3 "$ROOT/tools/build_manual.py" "$STAGE/Welder-Manual.html" --os win   # Help > User Manual
 cp "$ROOT/tools/windows/try-it.bat" "$STAGE/"
 cp "$ROOT/tools/windows/Welder.bat" "$STAGE/"

@@ -537,7 +537,7 @@ void createNode(App& app, UiState& ui, const std::string& type, const json& para
         const ImVec2 at0 = ui.graph.createAt;
         const bool atValid = ui.graph.createAtValid;
         openFileDialog(ui, "Read File(s)", false,
-                       {".exr", ".dpx", ".tif", ".tiff", ".png", ".jpg", ".jpeg", ".tga", ".bmp", ".hdr", ".mov", ".mp4", ".mkv",
+                       {".exr", ".dpx", ".cin", ".tif", ".tiff", ".png", ".jpg", ".jpeg", ".tga", ".bmp", ".hdr", ".mov", ".mp4", ".mkv",
                         ".avi", ".mxf", ".m4v", ".webm", ".mts"},
                        [&app, &ui, at0, atValid, branch](const std::string& path) {
                            // the first at the click, the next ones beside it

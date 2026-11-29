@@ -27,11 +27,20 @@ Raster readDpx(const std::string& path);
 // bits: 8, 10, 12 or 16. n: 1, 3 or 4.
 void writeDpx(const std::string& path, const Raster& r, int bits, double fps = 0, bool bigEndian=true, bool fill=true, int transfer=0);
 
+// Cineon (.cin, Kodak 4.5): the film-scan format DPX grew out of. Reads 8 / 10 / 12 / 16-bit, RGB or
+// one channel, 10-bit filled into 32-bit words (packing 5) or tightly packed, either byte order;
+// writes 10-bit RGB filled into 32-bit words, big-endian, as scanners and other apps expect.
+// Samples are the file's code values / max (printing density for log scans: the Read's Cineon
+// colour space linearises them).
+Raster readCineon(const std::string& path);
+// bits: 8, 10 or 16. Alpha is dropped (Cineon has no alpha); grey stays one channel.
+void writeCineon(const std::string& path, const Raster& r, int bits = 10);
+
 Raster readTiff(const std::string& path);
 // bits: 8, 16 (integer) or 32 (float); compression: "none", "lzw", "zip" (Deflate) or "packbits".
 void writeTiff(const std::string& path, const Raster& r, int bits, const std::string& compression);
 
-// Whether the file's samples are float (TIFF SampleFormat 3, DPX 32-bit).
+// Whether the file's samples are float (TIFF SampleFormat 3, DPX 32-bit; never Cineon).
 bool isFloatFile(const std::string& path);
 
 std::vector<unsigned char> readFile(const std::string& path);

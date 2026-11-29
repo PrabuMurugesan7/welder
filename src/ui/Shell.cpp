@@ -599,7 +599,7 @@ void drawMenuBar(App& app, UiState& ui) {
         }
         if (ImGui::MenuItem("Keyboard Shortcuts")) ui.showShortcuts = true;
         ImGui::Separator();
-        if (ImGui::MenuItem("Report a Bug...")) ml::openFolder("https://github.com/weldereffects/welder/issues/new/choose");
+        if (ImGui::MenuItem("Report a Bug...")) ml::openFolder(update::kNewIssuePage);
         if (ImGui::IsItemHovered()) ImGui::SetTooltip("Opens Welder's issue page on GitHub (Welder %s)", STRATA_VERSION);
         if (ImGui::MenuItem("Open Crash Reports Folder")) {
             std::error_code ec;

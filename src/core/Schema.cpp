@@ -231,7 +231,7 @@ std::vector<NodeDef> build() {
                  {Ch("channels", "channels", "all"), File("file", "file"), File("proxy","proxy"),
                   Width(C("frame_mode","frame","expression",{"expression","start at","offset"}),90),
                   Same(S("frame","",""),true),Width(C("views","views","main",{"main"}),300),
-                  Width(C("file_type", "file type", "exr", {"exr", "dpx", "tiff", "png", "jpeg", "targa", "bmp", "hdr", "mov", "mxf", "mkv", "avi", "mp4"}), 90),
+                  Width(C("file_type", "file type", "exr", {"exr", "dpx", "cin", "tiff", "png", "jpeg", "targa", "bmp", "hdr", "mov", "mxf", "mkv", "avi", "mp4"}), 90),
                   Width(CS("colorspace", "Output Transform", "default", {"default", "working"}), 200),
                   Same(B("raw", "raw data", false)), B("premultiplied","premultiplied",false),
                   B("create_directories","create directories",true),Field(I("render_order","render order",1,-100000,100000),72),

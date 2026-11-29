@@ -185,6 +185,11 @@ else()
   set(WELDER_VERSION_FULL "${PROJECT_VERSION}")
 endif()
 target_compile_definitions(strata_core PUBLIC STRATA_VERSION="${WELDER_VERSION_FULL}")
+# The GitHub repository this build belongs to: where Help > Check for Updates looks for releases and
+# where bug reports go. Team / studio builds set their own fork so artists aren't offered a build
+# without the team's changes (-DWELDER_GITHUB_REPO=owner/name).
+set(WELDER_GITHUB_REPO "anishsreedhar/welder" CACHE STRING "GitHub owner/name for updates and bug reports")
+target_compile_definitions(strata_core PUBLIC WELDER_GITHUB_REPO="${WELDER_GITHUB_REPO}")
 # dev builds find tools/python (the welder module for scripts) in the source tree
 set_source_files_properties(src/core/ScriptApi.cpp PROPERTIES COMPILE_DEFINITIONS WELDER_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
 
@@ -364,7 +369,7 @@ if(NOT MSVC)
 endif()
 
 # ---------------------------------------------------------------- CLI
-add_executable(welder src/cli/main.cpp ${WELDER_RC})
+add_executable(welder src/cli/main.cpp src/cli/Stress.cpp ${WELDER_RC})
 target_link_libraries(welder PRIVATE strata_core)
 
 # ---------------------------------------------------------------- tests
