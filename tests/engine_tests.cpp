@@ -2928,6 +2928,37 @@ int main(int argc, char** argv) {
             std::string error;auto forward=color::convert(color::kDefaultConfig,color::kLinearRec709,space,&error),back=color::convert(color::kDefaultConfig,space,color::kLinearRec709,&error);CHECK(forward && back);if(!forward || !back)continue;
             float values[3]={.02f,.18f,.9f};forward->apply(values,1,3);back->apply(values,1,3);CHECK_NEAR(values[0],.02,1e-5);CHECK_NEAR(values[2],.9,1e-5);
         }
+#ifdef STRATA_HAVE_OCIO
+        // The ACES studio config has no "Cineon" or GammaN: DPX / Cineon Writes in an ACEScg comp
+        // used to fail with "unknown colour space 'Cineon'". They're bridged through ACES2065-1.
+        for(const std::string space:{"Cineon","Gamma2.2","rec709"}){
+            std::string error;auto forward=color::convert(color::kDefaultConfig,"ACEScg",space,&error),back=color::convert(color::kDefaultConfig,space,"ACEScg",&error);
+            CHECK(forward && back);if(!forward || !back){std::printf("    ACEScg <-> %s: %s\n",space.c_str(),error.c_str());continue;}
+            for(const float grey:{.02f,.18f,.9f}){  // neutral greys: a log encoding can't hold the negatives an out-of-gamut colour gets
+                float values[3]={grey,grey,grey};forward->apply(values,1,3);back->apply(values,1,3);
+                CHECK_NEAR(values[0],grey,1e-4);CHECK_NEAR(values[1],grey,1e-4);CHECK_NEAR(values[2],grey,1e-4);
+            }
+            CHECK(color::canonical(color::kDefaultConfig,space)==space);
+        }
+        {   // the same grey through ACEScg -> Cineon and linear Rec.709 -> Cineon: 18% grey stays 18% grey
+            std::string error;auto viaAces=color::convert(color::kDefaultConfig,"ACEScg","Cineon",&error),direct=color::convert(color::kDefaultConfig,color::kLinearRec709,"Cineon",&error);
+            float a[3]={.18f,.18f,.18f},b[3]={.18f,.18f,.18f};if(viaAces && direct){viaAces->apply(a,1,3);direct->apply(b,1,3);CHECK_NEAR(a[1],b[1],2e-3);}
+        }
+        {   // a DPX Write with the default colour space in an ACEScg comp renders (and reads back)
+            const auto dir=std::filesystem::temp_directory_path()/"strata_dpx_aces";std::filesystem::create_directories(dir);
+            for(const std::string ext:{".dpx",".cin"}){
+                const auto path=(dir/("aces"+ext)).string();
+                json j={{"strata",1},{"format",{{"width",8},{"height",4}}},{"project",{{"color",{{"config","ocio://studio-config-latest"},{"working","ACEScg"}}}}},
+                        {"nodes",json::array({{{"name","C"},{"type","Constant"},{"params",{{"color",{.18,.18,.18,1}},{"format",{8,4}}}}},
+                                              {{"name","W"},{"type","Write"},{"inputs",{"C"}},{"params",{{"file",path}}}},
+                                              {{"name","R"},{"type","Read"},{"params",{{"file",path}}}}})}};
+                auto c=Comp::fromJson(j,dir);Engine e;bool ok=true;
+                try{c->find("W")->execute(e,1);}catch(const std::exception& ex){ok=false;std::printf("    %s Write in ACEScg: %s\n",ext.c_str(),ex.what());}
+                CHECK(ok);
+                if(ok){auto back=e.renderRegion(c->find("R"),1,Box(0,0,8,4));CHECK_NEAR(back->at(2,2,back->ch("G")),.18,.01);}
+            }
+        }
+#endif
         // Even a callback scheduled after output must be refused before any frame is written.
         {
             auto c = comp(json::array({{{"name","W"},{"type","Write"},{"params",{{"after_render","pass"},{"allow_write_python",true}}}}}));

@@ -259,7 +259,8 @@ std::string canonical(const std::string& config, const std::string& space) {
 #ifdef STRATA_HAVE_OCIO
     if (auto c = cfg(config, nullptr)) {
         auto cs = c->getColorSpace(space.c_str());  // names, aliases and roles
-        return cs ? cs->getName() : "";
+        if (cs) return cs->getName();
+        return builtinKind(space) >= 4 ? space : "";  // Welder's own transfer spaces (convert bridges them)
     }
 #else
     (void)config;
@@ -268,12 +269,41 @@ std::string canonical(const std::string& config, const std::string& space) {
     return k==0?kLinearRec709:k==1?kSrgbTexture:k==2?"Raw":k==3?"ACES2065-1":k>=0?space:"";
 }
 
+// One transform after another (a built-in space bridged to a config's space).
+class ChainTransform final : public Transform {
+    TransformPtr a_, b_;
+public:
+    ChainTransform(TransformPtr a, TransformPtr b) : a_(std::move(a)), b_(std::move(b)) { identity = a_->identity && b_->identity; }
+    void apply(float* rgb, long n, int stride) const override {
+        if (!a_->identity) a_->apply(rgb, n, stride);
+        if (!b_->identity) b_->apply(rgb, n, stride);
+    }
+};
+
 TransformPtr convert(const std::string& config, const std::string& src, const std::string& dst, std::string* err) {
     if (src == dst) return identityT();
     const int builtinSource=builtinKind(src),builtinDest=builtinKind(dst);
     if((builtinSource>=4 || builtinDest>=4) && builtinSource>=0 && builtinDest>=0)return std::make_shared<BuiltinTransform>(builtinSource,builtinDest);
 #ifdef STRATA_HAVE_OCIO
     if (auto c = cfg(config, err)) {
+        // Welder's own transfer spaces (Cineon, Gamma1.8-2.8, rec709: the DPX / Cineon and integer
+        // defaults) that this config doesn't define - the ACES configs have no "Cineon" - are bridged
+        // through a scene-linear space the config does know.
+        const bool srcMissing = builtinSource >= 4 && !c->getColorSpace(src.c_str());
+        const bool dstMissing = builtinDest >= 4 && !c->getColorSpace(dst.c_str());
+        if (srcMissing || dstMissing) {
+            static const std::pair<const char*, int> pivots[] = {
+                {"ACES2065-1", 3}, {kLinearRec709, 0}, {"lin_rec709", 0}, {"Linear Rec.709 (sRGB)", 0}};
+            for (auto& [name, kind] : pivots) {
+                if (!c->getColorSpace(name)) continue;
+                TransformPtr a = srcMissing ? TransformPtr(std::make_shared<BuiltinTransform>(builtinSource, kind))
+                                            : convert(config, src, name, err);
+                TransformPtr b = dstMissing ? TransformPtr(std::make_shared<BuiltinTransform>(kind, builtinDest))
+                                            : convert(config, name, dst, err);
+                if (!a || !b) return nullptr;
+                return std::make_shared<ChainTransform>(a, b);
+            }
+        }
         if (!c->getColorSpace(src.c_str())) {
             if (err) *err = "unknown colour space '" + src + "'";
             return nullptr;
