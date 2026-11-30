@@ -4,6 +4,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
+#include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -210,7 +211,53 @@ Raster readDpx(const std::string& path) {
     return r;
 }
 
-void writeDpx(const std::string& path, const Raster& src, int bits, double fps, bool bigEndian, bool fill, int transfer) {
+std::string timecodeFromBcd(uint32_t bcd) {
+    if (bcd == 0xffffffffu) return "";
+    auto two = [&](int shift, int maxTens, int max) -> int {
+        const int t = (bcd >> (shift + 4)) & 0xf, u = (bcd >> shift) & 0xf;
+        if (t > maxTens || u > 9 || t * 10 + u > max) return -1;
+        return t * 10 + u;
+    };
+    // the high bits of the frame and seconds digits carry flags (drop frame, colour frame, field mark)
+    const int hh = two(24, 2, 23), mm = two(16, 5, 59), ss = (int)(((bcd >> 12) & 0x7) * 10 + ((bcd >> 8) & 0xf)),
+              ff = (int)(((bcd >> 4) & 0x3) * 10 + (bcd & 0xf));
+    if (hh < 0 || mm < 0 || ss > 59 || ff > 59 || ((bcd >> 8) & 0xf) > 9 || (bcd & 0xf) > 9) return "";
+    char b[16];
+    std::snprintf(b, sizeof b, "%02d:%02d:%02d:%02d", hh, mm, ss, ff);
+    return b;
+}
+
+uint32_t timecodeToBcd(const std::string& tc) {
+    int hh, mm, ss, ff;
+    char c1, c2, c3;
+    if (std::sscanf(tc.c_str(), "%d%c%d%c%d%c%d", &hh, &c1, &mm, &c2, &ss, &c3, &ff) != 7) return 0xffffffffu;
+    if (hh < 0 || hh > 23 || mm < 0 || mm > 59 || ss < 0 || ss > 59 || ff < 0 || ff > 59) return 0xffffffffu;
+    auto bcd = [](int v) { return (uint32_t)((v / 10) << 4 | (v % 10)); };
+    return bcd(hh) << 24 | bcd(mm) << 16 | bcd(ss) << 8 | bcd(ff);
+}
+
+FileTimecode dpxTimecode(const std::string& path) {
+    FileTimecode t;
+    std::ifstream f(u8(path), std::ios::binary);
+    unsigned char h[2048];
+    if (!f.read((char*)h, sizeof h)) return t;
+    Bytes b{h, sizeof h, true};
+    if (std::memcmp(h, "XPDS", 4) == 0) b.be = false;
+    else if (std::memcmp(h, "SDPX", 4) != 0) return t;
+    t.timecode = timecodeFromBcd(b.u32(1920));
+    auto rate = [&](size_t o) {
+        const uint32_t v = b.u32(o);
+        float r;
+        std::memcpy(&r, &v, 4);
+        return v != 0xffffffffu && std::isfinite(r) && r > 0 && r < 1000 ? (double)r : 0.0;
+    };
+    t.fps = rate(1940);              // TV header frame rate
+    if (t.fps <= 0) t.fps = rate(1724);  // film header frame rate
+    return t;
+}
+
+void writeDpx(const std::string& path, const Raster& src, int bits, double fps, bool bigEndian, bool fill, int transfer,
+              const std::string& timecode) {
     if (bits != 8 && bits != 10 && bits != 12 && bits != 16) throw RenderError("DPX bit depth must be 8, 10, 12 or 16");
     const int W = src.w, H = src.h;
     const int n = src.n >= 4 ? 4 : src.n == 2 ? 3 : src.n;  // grey+alpha -> RGB; grey stays luma
@@ -257,6 +304,10 @@ void writeDpx(const std::string& path, const Raster& src, int bits, double fps, 
     if (fps > 0) {
         o.putf(1724, (float)fps);  // film header frame rate
         o.putf(1940, (float)fps);  // TV header frame rate
+    }
+    if (const uint32_t tc = timecodeToBcd(timecode); tc != 0xffffffffu) {
+        o.put32(1920, tc);  // TV header SMPTE timecode
+        o.put32(1924, 0);   // user bits
     }
 
     const size_t comps = (size_t)W * n;

@@ -164,7 +164,7 @@ comment line .nk apps skip, so a copy pasted back into Welder loses nothing.
 
 ## Verifying a translation
 
-The goal is pixel parity. The workflow for each new node mapping is:
-render a small test script in .nk apps, render the translated comp in Welder,
-and diff the EXRs. Sending real (even stripped-down) scripts is the fastest
-way to find gaps.
+The goal is pixel parity. For each new node mapping, render a small test script
+in its original app, then let `tools/nk_compare.py` import it, render it in
+Welder and compare every frame (docs/NK_COMPARE.md). Real scripts, even
+stripped-down ones, with their reference renders are the fastest way to find gaps.

@@ -26,7 +26,14 @@ extern "C" {
 #include <libavutil/pixdesc.h>
 #include <libswscale/swscale.h>
 }
+#ifdef STRATA_HAVE_SWRESAMPLE
+extern "C" {
+#include <libavutil/channel_layout.h>
+#include <libswresample/swresample.h>
+}
 #endif
+#endif
+#include <map>
 
 namespace strata::movie {
 
@@ -39,8 +46,25 @@ bool isMoviePath(const std::string& path) {
            e == ".mts" || e == ".m2ts" || e == ".ts" || e == ".mpg" || e == ".mpeg";
 }
 
+std::string addFrames(const std::string& tc, long frames, double fps) {
+    int hh, mm, ss, ff;
+    char c1, c2, c3;
+    if (std::sscanf(tc.c_str(), "%d%c%d%c%d%c%d", &hh, &c1, &mm, &c2, &ss, &c3, &ff) != 7) return "";
+    const long rate = std::max(1L, std::lround(fps > 0 ? fps : 24));
+    const long day = 24L * 3600 * rate;
+    long n = (((long)hh * 60 + mm) * 60 + ss) * rate + ff + frames;
+    n = ((n % day) + day) % day;
+    char b[48];
+    std::snprintf(b, sizeof b, "%02ld:%02ld:%02ld:%02ld", n / (3600 * rate), n / (60 * rate) % 60, n / rate % 60, n % rate);
+    return b;
+}
+
 #ifndef STRATA_HAVE_FFMPEG
 
+bool audioAvailable() { return false; }
+std::shared_ptr<const Audio> readAudio(const std::string& path, int, int) {
+    throw RenderError("audio needs FFmpeg, which this build of Welder doesn't include: " + path);
+}
 bool available() { return false; }
 bool codecAvailable(const std::string&){return false;}
 void writeJpeg(const std::string& p,const raster::Raster&,int,const std::string&){throw RenderError("JPEG sampling requires FFmpeg: "+p);}
@@ -198,6 +222,19 @@ struct Reader {
         info.height = dec->height;
         info.fps = av_q2d(rate);
         info.codec = codec->name;
+        {  // start timecode: the video stream's tag, the file's, or a QuickTime tmcd (data) track's
+            auto tag = [](AVDictionary* d) -> std::string {
+                const AVDictionaryEntry* t = av_dict_get(d, "timecode", nullptr, 0);
+                return t && t->value ? t->value : "";
+            };
+            std::string tc = tag(st->metadata);
+            if (tc.empty()) tc = tag(fmt->metadata);
+            for (unsigned i = 0; i < fmt->nb_streams && tc.empty(); ++i) tc = tag(fmt->streams[i]->metadata);
+            for (auto& ch : tc) if (ch == ';' || ch == '.') ch = ':';  // drop-frame separators: shown as non-drop
+            info.timecode = addFrames(tc, 0, av_q2d(rate));
+            for (unsigned i = 0; i < fmt->nb_streams; ++i)
+                if (fmt->streams[i]->codecpar->codec_type == AVMEDIA_TYPE_AUDIO) info.audio = true;
+        }
         const auto transfer=st->codecpar->color_trc;
         info.transfer=transfer==AVCOL_TRC_GAMMA22?"Gamma2.2":transfer==AVCOL_TRC_GAMMA28?"Gamma2.8":transfer==AVCOL_TRC_LINEAR?"linear":transfer==AVCOL_TRC_IEC61966_2_1?"sRGB":"";
         nextIndex = 0;
@@ -397,6 +434,111 @@ std::shared_ptr<const raster::Raster> readFrame(const std::string& path, int ind
     auto r = reader(path);
     std::lock_guard<std::mutex> l(r->m);
     return r->get(index);
+}
+
+bool audioAvailable() {
+#ifdef STRATA_HAVE_SWRESAMPLE
+    return true;
+#else
+    return false;
+#endif
+}
+
+std::shared_ptr<const Audio> readAudio(const std::string& path, int rate, int channels) {
+#ifndef STRATA_HAVE_SWRESAMPLE
+    (void)rate;
+    (void)channels;
+    throw RenderError("this build of Welder can't decode audio (its FFmpeg has no libswresample): " + path);
+#else
+    rate = std::clamp(rate, 8000, 192000);
+    channels = std::clamp(channels, 1, 8);
+    std::error_code ec;
+    const auto mtime = fs::last_write_time(fs::u8path(path), ec);
+    if (ec) throw RenderError("cannot open audio " + path + ": no such file");
+    const std::string key = path + "@" + std::to_string((long long)mtime.time_since_epoch().count()) + "@" + std::to_string(rate) + "x" +
+                            std::to_string(channels);
+    static std::mutex cacheM;
+    static std::map<std::string, std::shared_ptr<const Audio>> cache;
+    {
+        std::lock_guard<std::mutex> l(cacheM);
+        if (auto it = cache.find(key); it != cache.end()) return it->second;
+    }
+    crash::crumb("read audio " + path);
+    struct Ctx {
+        AVFormatContext* fmt = nullptr;
+        AVCodecContext* dec = nullptr;
+        SwrContext* swr = nullptr;
+        AVPacket* pkt = nullptr;
+        AVFrame* frame = nullptr;
+        ~Ctx() {
+            av_frame_free(&frame);
+            av_packet_free(&pkt);
+            swr_free(&swr);
+            avcodec_free_context(&dec);
+            if (fmt) avformat_close_input(&fmt);
+        }
+    } c;
+    int e = avformat_open_input(&c.fmt, path.c_str(), nullptr, nullptr);
+    if (e < 0) throw RenderError("cannot open audio " + path + ": " + averr(e));
+    if ((e = avformat_find_stream_info(c.fmt, nullptr)) < 0) throw RenderError("cannot inspect audio " + path + ": " + averr(e));
+    const AVCodec* codec = nullptr;
+    const int si = av_find_best_stream(c.fmt, AVMEDIA_TYPE_AUDIO, -1, -1, &codec, 0);
+    if (si < 0 || !codec) throw RenderError("no audio this build can decode in " + path);
+    AVStream* st = c.fmt->streams[si];
+    c.dec = avcodec_alloc_context3(codec);
+    avcodec_parameters_to_context(c.dec, st->codecpar);
+    if ((e = avcodec_open2(c.dec, codec, nullptr)) < 0) throw RenderError("cannot decode audio in " + path + ": " + averr(e));
+    c.pkt = av_packet_alloc();
+    c.frame = av_frame_alloc();
+    auto out = std::make_shared<Audio>();
+    out->rate = rate;
+    out->channels = channels;
+    // A mono source is resampled as mono and copied to every output channel, so it plays at full
+    // level on both sides (FFmpeg's own upmix puts it 3 dB down on each).
+    const int mix = c.dec->ch_layout.nb_channels == 1 ? 1 : channels;
+    AVChannelLayout layout;
+    av_channel_layout_default(&layout, mix);
+    std::vector<float> tmp;
+    auto take = [&](const uint8_t* const* in, int n) {  // in == nullptr: flush
+        const int room = swr_get_out_samples(c.swr, n);
+        if (room <= 0) return;
+        tmp.resize((size_t)room * mix);
+        uint8_t* dst = (uint8_t*)tmp.data();
+        const int got = std::max(0, swr_convert(c.swr, &dst, room, (const uint8_t**)in, n));
+        const size_t at = out->samples.size();
+        out->samples.resize(at + (size_t)got * channels);
+        float* o = out->samples.data() + at;
+        for (int i = 0; i < got; ++i)
+            for (int ch = 0; ch < channels; ++ch) o[(size_t)i * channels + ch] = tmp[(size_t)i * mix + (mix == 1 ? 0 : ch)];
+    };
+    auto convert = [&](const AVFrame* f) {
+        if (!c.swr) {
+            if ((e = swr_alloc_set_opts2(&c.swr, &layout, AV_SAMPLE_FMT_FLT, rate, &f->ch_layout, (AVSampleFormat)f->format,
+                                         f->sample_rate, 0, nullptr)) < 0 ||
+                (e = swr_init(c.swr)) < 0)
+                throw RenderError("cannot convert the audio in " + path + ": " + averr(e));
+        }
+        take(f->extended_data, f->nb_samples);
+    };
+    auto drain = [&]() {
+        while ((e = avcodec_receive_frame(c.dec, c.frame)) >= 0) {
+            convert(c.frame);
+            av_frame_unref(c.frame);
+        }
+    };
+    while (av_read_frame(c.fmt, c.pkt) >= 0) {
+        if (c.pkt->stream_index == si && avcodec_send_packet(c.dec, c.pkt) >= 0) drain();
+        av_packet_unref(c.pkt);
+    }
+    avcodec_send_packet(c.dec, nullptr);
+    drain();
+    if (c.swr) take(nullptr, 0);  // what the resampler still holds
+    av_channel_layout_uninit(&layout);
+    std::lock_guard<std::mutex> l(cacheM);
+    if (cache.size() >= 8) cache.clear();
+    cache[key] = out;
+    return out;
+#endif
 }
 
 // ------------------------------------------------------------------ Writer

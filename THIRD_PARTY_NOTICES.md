@@ -18,13 +18,14 @@ licence texts are in the `licenses/` folder next to this file.
 | Expat (for OpenColorIO) | 2.6.4 | MIT | `licenses/expat.txt` |
 | minizip-ng (for OpenColorIO) | 4.0.7 | Zlib | `licenses/minizip-ng.txt` |
 | zlib | 1.3.1 | Zlib | `licenses/zlib.txt` |
-| FFmpeg (libavcodec, libavformat, libavutil, libswscale) | 7.1.1 | LGPL-2.1-or-later | `licenses/FFmpeg-LGPL-2.1.txt` |
+| FFmpeg (libavcodec, libavformat, libavutil, libswscale, libswresample) | 7.1.1 | LGPL-2.1-or-later | `licenses/FFmpeg-LGPL-2.1.txt` |
 | ncnn (for the RIFE node) | 20250916 | BSD-3-Clause | `licenses/ncnn.txt` |
 | OpenFX headers | | BSD-3-Clause | `licenses/OpenFX.txt` |
 | Dear ImGui (docking branch) | | MIT | `licenses/DearImGui.txt` |
 | GLFW | 3.4 | Zlib | `licenses/GLFW.txt` |
 | nlohmann/json | | MIT | `licenses/nlohmann-json.txt` |
 | ufbx (FBX import) | 0.21.3 | MIT or public domain (either) | `licenses/ufbx.txt` |
+| miniaudio (audio playback) | 0.11.22 | Public domain or MIT-0 (either) | `licenses/miniaudio.txt` |
 | stb_image, stb_image_write | 2.30 | Public domain or MIT (either) | in the headers, `third_party/stb` |
 | Vulkan headers | 1.3.275 | Apache-2.0 or MIT | headers only; Vulkan is loaded at run time |
 | NVIDIA nv-codec-headers (FFmpeg's NVENC loader) | 12.1.14.0 | MIT | `licenses/nv-codec-headers.txt` |

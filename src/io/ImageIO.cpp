@@ -1,6 +1,7 @@
 #include "MovieIO.h"
 #include "../core/Crash.h"
 #include "ImageIO.h"
+#include "OiioIO.h"
 #include "PsdIO.h"
 
 #include <algorithm>
@@ -39,6 +40,8 @@ bool isSupportedImagePath(const std::string& path) {
     return e == ".exr" || e == ".png" || e == ".jpg" || e == ".jpeg" || e == ".tga" || e == ".bmp" || e == ".hdr" ||
            e == ".dpx" || e == ".cin" || e == ".tif" || e == ".tiff" || e == ".psd" || e == ".psb";
 }
+
+bool isReadableImagePath(const std::string& path) { return isSupportedImagePath(path) || oiio::canRead(path); }
 
 bool writesFloat(const std::string& path, const WriteOptions& o) {
     std::string e = ext(path);
@@ -80,8 +83,18 @@ ExrFile readImage(const std::string& path, const ReadOptions& o) {
     std::string e = ext(path);
     if (e == ".exr") return readExr(path);
     if (isPsdPath(path)) return readPsd(path, o);
-    if (!isSupportedImagePath(path)) throw RenderError("unsupported image format: " + path);
-    raster::Raster r = e == ".dpx" ? raster::readDpx(path) : e == ".cin" ? raster::readCineon(path) : e == ".tif" || e == ".tiff" ? raster::readTiff(path) : readStb(path);
+    if (!isSupportedImagePath(path)) {
+        if (oiio::canRead(path)) return fromRaster(oiio::read(path), o);  // OpenImageIO, when built in
+        throw RenderError("unsupported image format: " + path);
+    }
+    raster::Raster r;
+    try {
+        r = e == ".dpx" ? raster::readDpx(path) : e == ".cin" ? raster::readCineon(path) : e == ".tif" || e == ".tiff" ? raster::readTiff(path) : readStb(path);
+    } catch (const RenderError&) {
+        // a flavour the built-in reader turns down (JPEG-in-TIFF, CMYK JPEG, ...): OpenImageIO, when built in
+        if (!oiio::canRead(path) || !std::filesystem::exists(path)) throw;
+        r = oiio::read(path);
+    }
     return fromRaster(r, o);
 }
 
@@ -202,7 +215,7 @@ void writeImage(const std::string& path, const Image& src, const Format& fmt, co
     int bits = o.bitDepth ? o.bitDepth : defaultBitDepth(path);
 
     if (e == ".cin") { raster::writeCineon(path, r, bits == 8 || bits == 16 ? bits : 10); return; }
-    if (e == ".dpx") { raster::writeDpx(path,r,bits,o.fps,o.dpxBigEndian,o.dpxFill,o.dpxTransfer); return; }
+    if (e == ".dpx") { raster::writeDpx(path,r,bits,o.timecodeFps>0?o.timecodeFps:o.fps,o.dpxBigEndian,o.dpxFill,o.dpxTransfer,o.timecode); return; }
     if (e == ".tif" || e == ".tiff") { raster::writeTiff(path, r, bits, o.tiffCompression); return; }
     if (e == ".hdr") {
         if (!stbi_write_hdr(path.c_str(), r.w, r.h, r.n, r.px.data())) throw RenderError("failed to write " + path);

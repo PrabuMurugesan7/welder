@@ -30,6 +30,7 @@
 #include "io/ImageIO.h"
 #include "io/PsdIO.h"
 #include "io/MovieIO.h"
+#include "io/OiioIO.h"
 #include "io/RasterIO.h"
 #include "nodes/NodeUtils.h"
 #include "nodes/Sample.h"
@@ -503,6 +504,160 @@ int main(int argc, char** argv) {
             threw = true;
         }
         CHECK(threw);
+    });
+    test("Timecode: BCD helpers, DPX header round trip, Read -> Write keeps it (R1)", [] {
+        CHECK(raster::timecodeToBcd("01:02:03:04") == 0x01020304u);
+        CHECK(raster::timecodeFromBcd(0x01020304u) == "01:02:03:04");
+        CHECK(raster::timecodeFromBcd(0x105980E9u) == "10:59:00:29");  // drop-frame / colour-frame / field flag bits ignored
+        CHECK(raster::timecodeToBcd("nope") == 0xffffffffu);
+        CHECK(raster::timecodeFromBcd(0xffffffffu).empty());
+        CHECK(movie::addFrames("00:59:59:23", 1, 24) == "01:00:00:00");
+        CHECK(movie::addFrames("23:59:59:24", 1, 25) == "00:00:00:00");
+        CHECK(movie::addFrames("01:00:00:00", 30, 29.97) == "01:00:01:00");
+        CHECK(movie::addFrames("x", 1, 24).empty());
+        const auto dir = std::filesystem::temp_directory_path() / "welder_tc_test";
+        std::filesystem::remove_all(dir);
+        std::filesystem::create_directories(dir);
+        const std::string d = dir.generic_string();
+        json j = json::parse(R"({
+            "format": {"width": 8, "height": 4}, "frame_range": [1001, 1002], "fps": 25,
+            "nodes": [
+                {"name": "C", "type": "Constant"},
+                {"name": "TC", "type": "AddTimeCode", "inputs": ["C"], "params": {"startcode": "10:00:00:00", "fps": 25}},
+                {"name": "W", "type": "Write", "inputs": ["TC"], "params": {"file": ")" + d + R"(/a.####.dpx", "file_type": "dpx"}},
+                {"name": "WE", "type": "Write", "inputs": ["TC"], "params": {"file": ")" + d + R"(/a.####.exr", "file_type": "exr"}},
+                {"name": "R", "type": "Read", "params": {"file": ")" + d + R"(/a.####.dpx", "first": 1001, "last": 1002}},
+                {"name": "RE", "type": "Read", "params": {"file": ")" + d + R"(/a.####.exr", "first": 1001, "last": 1002}},
+                {"name": "W2", "type": "Write", "inputs": ["R"], "params": {"file": ")" + d + R"(/b.####.dpx", "file_type": "dpx"}}
+            ]})");
+        auto c = Comp::fromJson(j, dir);
+        Engine e;
+        for (double f : {1001.0, 1002.0}) {
+            c->find("W")->execute(e, f);
+            c->find("WE")->execute(e, f);
+        }
+        const auto tc = raster::dpxTimecode(d + "/a.1002.dpx");
+        CHECK(tc.timecode == "10:00:00:01");
+        CHECK_NEAR(tc.fps, 25, 1e-6);
+        CHECK(c->find("R")->metadata(1002).value("timecode", "") == "10:00:00:01");
+        CHECK(c->find("RE")->metadata(1001).value("timecode", "") == "10:00:00:00");
+        c->find("W2")->execute(e, 1001);  // a DPX read and written again keeps its timecode
+        CHECK(raster::dpxTimecode(d + "/b.1001.dpx").timecode == "10:00:00:00");
+        CHECK(raster::dpxTimecode(d + "/missing.dpx").timecode.empty());
+        if (movie::available()) {  // a movie's start timecode, and each frame's
+            json m = json::parse(R"({
+                "format": {"width": 16, "height": 8}, "frame_range": [1, 3], "fps": 24,
+                "nodes": [
+                    {"name": "C", "type": "Constant"},
+                    {"name": "TC", "type": "AddTimeCode", "inputs": ["C"], "params": {"startcode": "01:00:10:00", "fps": 24}},
+                    {"name": "W", "type": "Write", "inputs": ["TC"], "params": {"file": ")" + d + R"(/m.mov", "file_type": "mov"}},
+                    {"name": "R", "type": "Read", "params": {"file": ")" + d + R"(/m.mov"}}
+                ]})");
+            auto mc = Comp::fromJson(m, dir);
+            Node* w = mc->find("W");
+            w->beginExecute(e, 1, 3);
+            for (double f : {1.0, 2.0, 3.0}) w->execute(e, f);
+            w->finishExecute(true);
+            CHECK(movie::probe(d + "/m.mov").timecode == "01:00:10:00");
+            CHECK(mc->find("R")->metadata(3).value("timecode", "") == "01:00:10:02");
+        }
+    });
+    test("OpenImageIO fallback: a Read opens formats Welder has no reader for (R1)", [] {
+        const auto dir = std::filesystem::temp_directory_path() / "welder_oiio_test";
+        std::filesystem::remove_all(dir);
+        std::filesystem::create_directories(dir);
+        const std::string ppm = (dir / "c.0001.ppm").generic_string();
+        {  // 4x2 binary PPM, 8-bit: the top row red, the bottom row (0, 128, 255)
+            std::ofstream f(ppm, std::ios::binary);
+            f << "P6\n4 2\n255\n";
+            for (int i = 0; i < 4; ++i) f.put((char)255).put(0).put(0);
+            for (int i = 0; i < 4; ++i) f.put(0).put((char)128).put((char)255);
+        }
+        CHECK(!isSupportedImagePath(ppm));  // not one of Welder's own formats (nor writable)
+        CHECK(isReadableImagePath(ppm) == oiio::available());
+        if (!oiio::available()) {
+            bool threw = false;
+            try { readImage(ppm); } catch (const RenderError&) { threw = true; }
+            CHECK(threw);
+            std::printf("    (built without OpenImageIO: the fallback is off)\n");
+            return;
+        }
+        std::printf("    OpenImageIO %s, %zu extensions\n", oiio::version().c_str(), oiio::extensions().size());
+        CHECK(oiio::canRead("x.sgi") && oiio::canRead("X.PPM") && !oiio::canRead("x.nope"));
+        ReadOptions raw;
+        raw.raw = true;
+        auto f = readImage(ppm, raw);
+        CHECK(f.format.width == 4 && f.format.height == 2);
+        CHECK_NEAR(f.image->at(1, 1, 0), 1.0, 1e-6);         // top row (y = 1, bottom-left origin) red
+        CHECK_NEAR(f.image->at(1, 0, 1), 128 / 255.0, 1e-6);  // bottom row
+        CHECK_NEAR(f.image->at(1, 0, 2), 1.0, 1e-6);
+        json j = json::parse(R"({"nodes": [{"name": "R", "type": "Read", "params": {"file": ")" + (dir / "c.####.ppm").generic_string() +
+                             R"(", "first": 1, "last": 1, "raw": true}}]})");
+        auto c = Comp::fromJson(j, dir);
+        CHECK_NEAR(px(render(*c, "R", 1), 0, 0, "B"), 1.0, 1e-5);
+        // a TIFF the built-in reader turns down still opens (here: not a TIFF at all -> both fail cleanly)
+        const std::string bad = (dir / "bad.tif").generic_string();
+        std::ofstream(bad) << "not a tiff";
+        bool threw = false;
+        try { readImage(bad); } catch (const RenderError&) { threw = true; }
+        CHECK(threw);
+    });
+    test("Comp audio: project settings round trip, decoding, movie Writes mux it (R1)", [] {
+        const auto dir = std::filesystem::temp_directory_path() / "welder_audio_test";
+        std::filesystem::remove_all(dir);
+        std::filesystem::create_directories(dir);
+        const std::string d = dir.generic_string();
+        {  // 1 s of a 440 Hz sine at half level, 44.1 kHz 16-bit mono WAV
+            const int rate = 44100, n = rate;
+            std::ofstream f(d + "/tone.wav", std::ios::binary);
+            auto u32 = [&](uint32_t v) { f.write((const char*)&v, 4); };
+            auto u16 = [&](uint16_t v) { f.write((const char*)&v, 2); };
+            f.write("RIFF", 4); u32(36 + n * 2); f.write("WAVEfmt ", 8); u32(16); u16(1); u16(1); u32(rate); u32(rate * 2); u16(2); u16(16);
+            f.write("data", 4); u32(n * 2);
+            for (int i = 0; i < n; ++i) u16((uint16_t)(int16_t)std::lround(16383 * std::sin(2 * M_PI * 440 * i / rate)));
+        }
+        json j = json::parse(R"({
+            "format": {"width": 16, "height": 8}, "frame_range": [101, 124], "fps": 24,
+            "project": {"audio": {"file": "tone.wav", "start": 101, "gain_db": -3, "mute": false}},
+            "nodes": [
+                {"name": "C", "type": "Constant"},
+                {"name": "W", "type": "Write", "inputs": ["C"], "params": {"file": "out.mov", "file_type": "mov"}},
+                {"name": "W2", "type": "Write", "inputs": ["C"], "params": {"file": "silent.mov", "file_type": "mov", "comp_audio": false}}
+            ]})");
+        auto c = Comp::fromJson(j, dir);
+        CHECK(c->project.audioFile == "tone.wav");
+        CHECK(c->project.audioStart == 101);
+        CHECK(c->project.audioGainDb == -3);
+        const json saved = c->toJson();
+        CHECK(saved["project"]["audio"]["start"] == 101);
+        CHECK(Comp::fromJson(saved, dir)->project.audioFile == "tone.wav");
+        CHECK(!Comp::fromJson(json::parse(R"({"nodes": []})"), dir)->toJson().contains("project") ||
+              !Comp::fromJson(json::parse(R"({"nodes": []})"), dir)->toJson()["project"].contains("audio"));
+        if (!movie::audioAvailable()) {
+            std::printf("    (no audio decoders in this build: decoding and muxing skipped)\n");
+            return;
+        }
+        auto a = movie::readAudio(d + "/tone.wav", 48000, 2);
+        CHECK(a->channels == 2 && a->rate == 48000);
+        CHECK_NEAR(a->seconds(), 1.0, 0.01);
+        float peak = 0;
+        for (float s : a->samples) peak = std::max(peak, std::fabs(s));
+        CHECK_NEAR(peak, 0.5, 0.02);
+        CHECK(a == movie::readAudio(d + "/tone.wav", 48000, 2));  // cached
+        bool threw = false;
+        try { movie::readAudio(d + "/missing.wav"); } catch (const std::exception&) { threw = true; }
+        CHECK(threw);
+        Engine e;
+        for (const char* name : {"W", "W2"}) {
+            Node* w = c->find(name);
+            w->beginExecute(e, 101, 124);
+            for (int f = 101; f <= 124; ++f) w->execute(e, f);
+            w->finishExecute(true);
+        }
+        CHECK(movie::probe(d + "/out.mov").audio);
+        CHECK(!movie::probe(d + "/silent.mov").audio);
+        auto back = movie::readAudio(d + "/out.mov", 48000, 2);  // the movie's sound is the tone
+        CHECK_NEAR(back->seconds(), 1.0, 0.05);
     });
     test("SetMetadata / CopyMetadata, and metadata into and out of EXR headers (#99)", [] {
         const auto dir = std::filesystem::temp_directory_path() / "welder_md_test";

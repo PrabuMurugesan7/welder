@@ -37,19 +37,21 @@ fi
 export PKG_CONFIG_PATH="$HW/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
 
 DEC=prores,h264,hevc,dnxhd,mjpeg,mpeg4,mpeg2video,mpeg1video,vp9,ffv1,png,qtrle,v210,v210x,dvvideo,rawvideo,tiff,dpx,exr
+# audio, for the comp's sound track (Project Settings > Audio): uncompressed PCM, AAC, MP3, FLAC, ALAC
+ADEC=pcm_u8,pcm_s16le,pcm_s16be,pcm_s24le,pcm_s24be,pcm_s32le,pcm_s32be,pcm_f32le,pcm_f32be,aac,mp3float,flac,alac
 ENC=prores_ks,dnxhd,mjpeg,mpeg4,ffv1,png,rawvideo,v210,qtrle
 HWENC=h264_nvenc,hevc_nvenc,h264_amf,hevc_amf,h264_vulkan,hevc_vulkan  # H.264 / H.265: hardware only
 HWARGS=(--enable-ffnvcodec --enable-nvenc --enable-amf --enable-vulkan)
-DMX=mov,matroska,avi,mxf,mpegts,mpegps,m4v,h264,hevc,rawvideo,image2,wav,mp3,aac,flac
+DMX=mov,matroska,avi,mxf,mpegts,mpegps,m4v,h264,hevc,rawvideo,image2,wav,aiff,mp3,aac,flac
 MUX=mov,mp4,matroska,avi,mxf
-PAR=h264,hevc,mpeg4video,mpegvideo,mjpeg,dnxhd,vp9,png,dvd_nav,prores
+PAR=h264,hevc,mpeg4video,mpegvideo,mjpeg,dnxhd,vp9,png,dvd_nav,prores,aac,mpegaudio,flac
 BSF=h264_mp4toannexb,hevc_mp4toannexb,vp9_superframe_split
 
 ARGS=(--prefix="$OUT" --disable-everything --enable-static --disable-shared --enable-pic
       --disable-programs --disable-doc --disable-network --disable-autodetect --disable-debug
-      --disable-avdevice --disable-avfilter --disable-swresample --disable-postproc
+      --disable-avdevice --disable-avfilter --disable-postproc --enable-swresample
       --enable-avcodec --enable-avformat --enable-swscale --enable-avutil
-      --enable-decoder=$DEC --enable-encoder=$ENC --enable-demuxer=$DMX --enable-muxer=$MUX
+      --enable-decoder=$DEC,$ADEC --enable-encoder=$ENC --enable-demuxer=$DMX --enable-muxer=$MUX
       --enable-parser=$PAR --enable-bsf=$BSF --enable-protocol=file --enable-zlib
       --pkg-config=pkg-config --extra-cflags="-I$HW/include")
 if [ "$WIN" = "--windows" ]; then

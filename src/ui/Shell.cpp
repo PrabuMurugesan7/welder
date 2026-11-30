@@ -10,6 +10,7 @@
 #include <future>
 #include <sstream>
 
+#include "AudioPlayer.h"
 #include "Panels.h"
 #include "McpService.h"
 #include "ScriptRunner.h"
@@ -858,6 +859,7 @@ void drawToolbar(App& app, UiState& ui) {
 // advancing only once the current frame has been shown. Runs every frame, even
 // when the timeline is hidden behind a maximized panel.
 void tickPlayback(App& app, UiState& ui) {
+    audioPlayer().update(*app.comp, app.frame, app.playing, app.playDir);  // the comp's sound track follows
     if (!app.playing) {
         ui.measuredFps = 0;
         ui.lastAdvance = 0;
