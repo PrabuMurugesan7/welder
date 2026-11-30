@@ -417,10 +417,6 @@ if(Python3_FOUND)
            COMMAND welder python tests/python_api_test.py ${CMAKE_BINARY_DIR}/python-api-test --python ${Python3_EXECUTABLE}
            WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
   # the MCP server as an AI client sees it: `welder mcp --headless` on stdio (tools/mcp_test.sh: the editor's)
-  # ShotGrid (Flow) menu against a stand-in server (tools/python/welder_shotgrid.py)
-  add_test(NAME shotgrid
-           COMMAND ${Python3_EXECUTABLE} tests/test_shotgrid.py $<TARGET_FILE:welder>
-           WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
   add_test(NAME mcp
            COMMAND ${Python3_EXECUTABLE} tests/mcp_test.py $<TARGET_FILE:welder> --headless
            WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})

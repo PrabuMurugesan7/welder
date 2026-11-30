@@ -410,12 +410,6 @@ std::string ScriptRunner::interpreter(const App& app) {
 
 std::vector<std::string> ScriptRunner::scriptDirs() {
     std::vector<std::string> dirs = {(fs::path(brand::configDir()) / "scripts").string()};
-    // the scripts that come with Welder (tools/scripts: the ShotGrid menu...), beside the module
-    if (const std::string mod = scripting::moduleDir(); !mod.empty()) {
-        std::error_code ec;
-        const fs::path bundled = fs::path(mod).parent_path() / "scripts";
-        if (fs::is_directory(bundled, ec)) dirs.push_back(bundled.string());
-    }
     if (const char* v = std::getenv("WELDER_SCRIPT_PATH")) {
         std::string s = v;
 #if defined(_WIN32)
