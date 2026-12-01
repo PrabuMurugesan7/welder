@@ -398,7 +398,7 @@ void App::loadSettings() {
                 updateFound.notes = u.value("notes", std::string());
                 updateFound.published = u.value("published", std::string());
             }
-            if (update::compareVersions(updateFound.version, STRATA_VERSION) <= 0) updateFound = {};  // installed since
+            if (update::compareVersions(updateFound.version, update::installedVersion()) <= 0) updateFound = {};  // installed since
             cacheDirSetting = j.value("cache_dir", std::string());
             setCacheRoot(cacheDirSetting);
         }

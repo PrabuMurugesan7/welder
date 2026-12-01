@@ -260,7 +260,7 @@ int main(int argc, char** argv) {
     test("LearnFix: training frames, jobs and errors", [] {
         json j = {{"strata", 1}, {"format", {{"width", 8}, {"height", 8}}}, {"frame_range", {1001, 1100}},
                   {"nodes", json::array({{{"name", "Plate"}, {"type", "Constant"}, {"params", {{"color", {0.2, 0.3, 0.4, 1}}, {"format", {8, 8}}}}},
-                                         {{"name", "Paint"}, {"type", "Grade"}, {"inputs", {"Plate"}}}, 
+                                         {{"name", "Paint"}, {"type", "Grade"}, {"inputs", {"Plate"}}},
                                          {{"name", "LF"}, {"type", "LearnFix"}, {"inputs", {"Plate", "Paint"}}}})}};
         auto c = Comp::fromJson(j, std::filesystem::temp_directory_path());
         auto* lf = dynamic_cast<mlnodes::MLNode*>(c->find("LF"));
@@ -314,6 +314,8 @@ int main(int argc, char** argv) {
         // add: the image plus albedo x light
         c = make({{"output", "add"}, {"light1_position", {0, 0, 2}}, {"light1_intensity", 4}, {"light1_specular", 0}});
         CHECK_NEAR(px(render(*c, "L"), 0, 0, "R"), 0.5 + 0.5 * 1.0, 1e-4);
+        c->find("L")->params.data["mix"] = 0.5;
+        CHECK_NEAR(px(render(*c, "L"), 0, 0, "R"), 0.75, 1e-4);
         // a directional light from behind the surface lights nothing
         c = make({{"output", "light only"}, {"light1_type", "directional"}, {"light1_direction", {0, 0, 1}}});
         CHECK_NEAR(px(render(*c, "L"), 1, 0, "R"), 0.0, 1e-6);
@@ -393,6 +395,44 @@ int main(int argc, char** argv) {
         // make local: no longer follows the file
         refs::makeLocal(offline->find("Warm"));
         CHECK(offline->find("Warm")->params.str("ref_file").empty());
+
+        // Simultaneous publishes must return different, complete versions with each writer's values.
+        std::promise<void> start;
+        auto ready = start.get_future().share();
+        std::vector<std::future<std::string>> jobs;
+        for (int i = 0; i < 4; ++i) {
+            jobs.push_back(std::async(std::launch::async, [comp = shot(1, 10 + i), ready]() {
+                ready.wait();
+                std::string published;
+                refs::publish(*comp, comp->find("Warm"), &published, nullptr, nullptr);
+                return published;
+            }));
+        }
+        start.set_value();
+        std::set<std::string> files;
+        for (int i = 0; i < 4; ++i) {
+            const auto published = jobs[i].get();
+            CHECK(!published.empty() && files.insert(published).second);
+            if (!published.empty()) {
+                std::ifstream input(published);
+                CHECK(json::parse(input).at("strata_nodes")[0].at("params").at("strength") == 10 + i);
+            }
+        }
+        CHECK((refs::versionsOnDisk(pattern) == std::vector<int>{1, 2, 3, 4, 5, 6}));
+
+        Comp nested;
+        Node* outer = nested.addNode("Group", "Outer", {{"ref_file", (dir / "Outer_v##.sgizmo").string()}});
+        Node* inner = nested.addNode("Group", "Inner", {{"ref_file", (dir / "Inner_v##.sgizmo").string()}});
+        inner->group = outer->name;
+        CHECK(refs::publish(nested, inner, nullptr, nullptr, nullptr));
+        CHECK(refs::publish(nested, outer, nullptr, nullptr, nullptr));
+        { std::ofstream file(dir / "nested.weld"); file << nested.toJson(); }
+        nested.addNode("Grade", "NewGrade")->group = inner->name;
+        CHECK(refs::publish(nested, inner, nullptr, nullptr, nullptr));
+        auto reopened = Comp::loadFile(dir / "nested.weld");
+        CHECK(reopened->find("Inner") && reopened->find("Inner")->params.num("ref_loaded", 0) == 2);
+        CHECK(reopened->find("NewGrade") && reopened->find("NewGrade")->group == "Inner");
+        CHECK(reopened->warnings.empty());
         fs::remove_all(dir);
     });
     test("update check and bug reports use this build's repository (WELDER_GITHUB_REPO)", [] {
@@ -401,6 +441,12 @@ int main(int argc, char** argv) {
         CHECK(std::string(update::kReleasesApi) == "https://api.github.com/repos/" + repo + "/releases?per_page=10");
         CHECK(std::string(update::kReleasesPage) == "https://github.com/" + repo + "/releases");
         CHECK(std::string(update::kNewIssuePage) == "https://github.com/" + repo + "/issues/new/choose");
+        std::vector<update::Release> found;
+        CHECK(update::parseReleases(R"([{"tag_name":"pfx/0.2.6/build-001"},{"tag_name":"pfx/0.2.6/build-002"}])", found));
+        CHECK(found.size() == 2);
+        CHECK(update::newestAfter(found, "pfx/0.2.6/build-001").version == "pfx/0.2.6/build-002");
+        CHECK(update::newestAfter(found, "pfx/0.2.6/build-002").version.empty());
+        CHECK(update::compareVersions("pfx/0.2.6/build-100", "pfx/0.2.7/build-001") < 0);
     });
 #ifndef _WIN32
     test("update check: the checker fetches the list with curl (issue #85)", [] {

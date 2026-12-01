@@ -192,6 +192,15 @@ target_compile_definitions(strata_core PUBLIC STRATA_VERSION="${WELDER_VERSION_F
 # without the team's changes (-DWELDER_GITHUB_REPO=owner/name).
 set(WELDER_GITHUB_REPO "anishsreedhar/welder" CACHE STRING "GitHub owner/name for updates and bug reports")
 target_compile_definitions(strata_core PUBLIC WELDER_GITHUB_REPO="${WELDER_GITHUB_REPO}")
+if(WELDER_GITHUB_REPO STREQUAL "anishsreedhar/welder")
+  set(WELDER_PFX_BUILD "001" CACHE STRING "PFX build number used by Check for Updates")
+  string(LENGTH "${WELDER_PFX_BUILD}" _pfx_build_digits)
+  if(NOT WELDER_PFX_BUILD MATCHES "^[0-9]+$" OR _pfx_build_digits GREATER 9)
+    message(FATAL_ERROR "WELDER_PFX_BUILD must contain a numeric build number of up to nine digits")
+  endif()
+  set_property(SOURCE src/core/Update.cpp APPEND PROPERTY COMPILE_DEFINITIONS
+    WELDER_UPDATE_VERSION="pfx/${WELDER_VERSION_FULL}/build-${WELDER_PFX_BUILD}")
+endif()
 # dev builds find tools/python (the welder module for scripts) in the source tree
 set_source_files_properties(src/core/ScriptApi.cpp PROPERTIES COMPILE_DEFINITIONS WELDER_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
 
@@ -412,6 +421,8 @@ endif()
 
 find_package(Python3 COMPONENTS Interpreter)
 if(Python3_FOUND)
+  add_test(NAME stress_workspace
+           COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/stress_workspace.py $<TARGET_FILE:welder>)
   # the scripting API end to end: a Python script driving the command-line program
   add_test(NAME python_api
            COMMAND welder python tests/python_api_test.py ${CMAKE_BINARY_DIR}/python-api-test --python ${Python3_EXECUTABLE}
