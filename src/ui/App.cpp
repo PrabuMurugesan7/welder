@@ -3411,6 +3411,7 @@ bool App::newComp() {
                                    {"integer", color::kSrgbTexture}, {"display", ""}, {"view", ""}}}};
     edit([this, j](Comp&) {
         comp = Comp::fromJson(j, fs::current_path());
+        color::matchProjectSpaces(*comp);
         ++compRevision_;
         ++compLoads;
         selection.clear();

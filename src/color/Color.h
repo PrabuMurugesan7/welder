@@ -33,12 +33,14 @@ constexpr const char* kSrgbTexture = "sRGB Encoded Rec.709 (sRGB)";
 
 // The comp's config and working space (with defaults filled in).
 std::string configOf(const Comp* c);
+void matchProjectSpaces(Comp& comp);
 std::string workingOf(const Comp* c);
 // The space 8-bit files (PNG, JPEG, ...) are read / written in by default.
 std::string defaultIntegerSpace(const Comp* c);
 
 // Whether the config loads (error message otherwise).
 std::string configError(const std::string& config);
+std::string reloadConfig(const std::string& config);
 
 struct SpaceInfo {
     std::string name, family, description;

@@ -3114,6 +3114,42 @@ int main(int argc, char** argv) {
             float values[3]={.02f,.18f,.9f};forward->apply(values,1,3);back->apply(values,1,3);CHECK_NEAR(values[0],.02,1e-5);CHECK_NEAR(values[2],.9,1e-5);
         }
 #ifdef STRATA_HAVE_OCIO
+        // A relative show config and its LUT resolve from the comp, including when a
+        // config overrides a transfer space with the same name as one supplied by Welder.
+        {
+            namespace fs = std::filesystem;
+            const auto dir = fs::temp_directory_path() / "welder-custom-ocio-test";
+            const auto show = dir / "show color";
+            fs::create_directories(show);
+            std::ofstream(show / "config.ocio")
+                << "ocio_profile_version: 2\nsearch_path: .\nroles: {scene_linear: ShowLinear, default: ShowLinear}\n"
+                   "displays: {Monitor: [!<View> {name: Dailies, colorspace: Cineon}]}\n"
+                   "file_rules: [!<Rule> {name: Default, colorspace: ShowLinear}]\n"
+                   "colorspaces:\n  - !<ColorSpace> {name: ShowLinear, aliases: [lin_rec709], bitdepth: 32f}\n"
+                   "  - !<ColorSpace> {name: Cineon, bitdepth: 32f, from_scene_reference: !<FileTransform> {src: show.cube}}\n";
+            Comp shot;
+            shot.baseDir = dir;
+            shot.project.ocioConfig = "show color/config.ocio";
+            const auto config = color::configOf(&shot);
+            for (const float gain : {0.5f, 0.25f}) {
+                std::ofstream(show / "show.cube") << "LUT_1D_SIZE 2\n0 0 0\n" << gain << " " << gain << " " << gain << "\n";
+                CHECK(color::reloadConfig(config).empty());
+                color::matchProjectSpaces(shot);
+                CHECK(shot.project.workingSpace == "ShowLinear");
+                CHECK(color::defaultView(config, "Monitor") == "Dailies");
+                const auto t = color::convert(config, "lin_rec709", "Cineon", nullptr);
+                CHECK(t != nullptr);
+                if (t) {
+                    float rgb[] = {0.8f, 0.4f, 0.2f};
+                    t->apply(rgb, 1, 3);
+                    CHECK_NEAR(rgb[0], 0.8f * gain, 1e-5);
+                }
+            }
+            fs::remove(show / "show.cube");
+            fs::remove(show / "config.ocio");
+            fs::remove(show);
+            fs::remove(dir);
+        }
         // The ACES studio config has no "Cineon" or GammaN: DPX / Cineon Writes in an ACEScg comp
         // used to fail with "unknown colour space 'Cineon'". They're bridged through ACES2065-1.
         for(const std::string space:{"Cineon","Gamma2.2","rec709"}){

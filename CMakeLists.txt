@@ -265,7 +265,22 @@ endif()
 # ---------------------------------------------------------------- OpenColorIO (colour management)
 # Build it with tools/build_ocio.sh, then configure with -DSTRATA_OCIO_DIR=<install dir>.
 set(STRATA_OCIO_DIR "" CACHE PATH "OpenColorIO install prefix (static, from tools/build_ocio.sh)")
-if(STRATA_OCIO_DIR)
+if(OpenColorIO_DIR)
+  # A packaged OCIO SDK provides its own compiler flags, import library and headers.
+  find_package(OpenColorIO 2.5 CONFIG REQUIRED)
+  target_link_libraries(strata_core PRIVATE OpenColorIO::OpenColorIO)
+  target_compile_definitions(strata_core PUBLIC STRATA_HAVE_OCIO=1)
+  get_target_property(_ocio_type OpenColorIO::OpenColorIO TYPE)
+  if(MSVC AND _ocio_type STREQUAL "SHARED_LIBRARY")
+    get_filename_component(_msvc_bin "${CMAKE_LINKER}" DIRECTORY)
+    add_custom_command(TARGET strata_core POST_BUILD
+      COMMAND ${CMAKE_COMMAND} "-DOCIO_DLL=$<TARGET_FILE:OpenColorIO::OpenColorIO>"
+              "-DDEST=$<TARGET_FILE_DIR:strata_core>" "-DDUMPBIN=${_msvc_bin}/dumpbin.exe"
+              -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/stage_ocio_windows.cmake"
+      VERBATIM)
+  endif()
+  message(STATUS "OCIO: using SDK at ${OpenColorIO_DIR}")
+elseif(STRATA_OCIO_DIR)
   set(_ocio_libs)
   # Static archives only: a shared lib that slips into the prefix (zlib installs libz.1.dylib on
   # macOS) would be linked by @rpath and the shipped app couldn't start on any other machine.
