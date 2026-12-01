@@ -35,6 +35,10 @@ struct Layer {
     std::vector<int> id, cov;  // channel indices, one per rank
 };
 Layer findLayer(const ChannelSet& cs, const std::string& layer);
+// Actual ranked layer names, including renderer-specific names such as ActorHitProxyMask.
+std::vector<std::string> layerNames(const ChannelSet& cs);
+// A display-only RGBA image. Never changes the input, its IDs or the keyer's output.
+ImagePtr previewImage(const Image& src, const std::string& layer, const std::string& matteList);
 // The id covering pixel `px` most (0 coverage: none).
 bool topId(const float* px, const Layer& L, float& id);
 

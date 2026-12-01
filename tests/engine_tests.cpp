@@ -8245,6 +8245,48 @@ Connections:  {
         std::printf("    1920x1080 perlin, 6 octaves: %.0f ms\n", ms);
     });
 
+    test("Cryptomatte: custom layers, viewer-only preview and proxy IDs", [] {
+        const ChannelSet channels = {"R", "G", "B", "A", "ActorHitProxyMask00.R", "ActorHitProxyMask00.G",
+                                     "ActorHitProxyMask00.B", "ActorHitProxyMask00.A"};
+        CHECK(crypto::layerNames(channels) == std::vector<std::string>{"ActorHitProxyMask"});
+        CHECK(crypto::layerNames({"R", "G", "FinalImageWorldNormal.X"}).empty());
+        CHECK(crypto::layerNames({"beauty00.R", "beauty00.G", "beauty00.B", "beauty00.A"}).empty());
+        Image beauty(Box(0, 0, 2, 2), {"beauty00.R", "beauty00.G", "beauty00.B", "beauty00.A"});
+        for (int y = 0; y < 2; ++y) for (int x = 0; x < 2; ++x) {
+            beauty.px(x, y)[0] = x == 0 && y == 0 ? 2.f : 6.f;
+            beauty.px(x, y)[1] = beauty.px(x, y)[3] = 1;
+        }
+        CHECK_NEAR(downsample(beauty, 0.5)->at(0, 0, 0), 5.f, 1e-6);
+        crypto::registerMetadata({{"cryptomatte/custom/name", "RendererIds"}});
+        CHECK(crypto::layerNames({"RendererIds00.R", "RendererIds00.G"}) == std::vector<std::string>{"RendererIds"});
+        Image src(Box(0, 0, 2, 2), channels);
+        const float a = crypto::idOf("A"), b = crypto::idOf("B");
+        for (int y = 0; y < 2; ++y)
+            for (int x = 0; x < 2; ++x) {
+                float* p = src.px(x, y);
+                p[0] = p[1] = p[2] = 0.5f;
+                p[3] = 1;
+                p[4] = x == 0 && y == 0 ? a : b;
+                p[5] = 1;
+            }
+        const auto original = src.data;
+        auto normal = crypto::previewImage(src, "ActorHitProxyMask", "");
+        auto selected = crypto::previewImage(src, "ActorHitProxyMask", "A");
+        CHECK(normal && selected && normal->channels == rgbaChannels());
+        CHECK(selected->at(0, 0, selected->ch("R")) > normal->at(0, 0, normal->ch("R")));
+        CHECK_NEAR(selected->at(1, 0, selected->ch("R")), normal->at(1, 0, normal->ch("R")), 1e-6);
+        CHECK(!crypto::previewImage(src, "missing", ""));
+        CHECK(src.data == original);  // display generation cannot change a matte or saved pixels
+        auto reduced = downsample(src, 0.5);
+        const auto layer = crypto::findLayer(reduced->channels, "ActorHitProxyMask");
+        const float* p = reduced->px(0, 0);
+        CHECK(crypto::bitsOf(p[layer.id[0]]) == crypto::bitsOf(b));
+        CHECK(crypto::bitsOf(p[layer.id[1]]) == crypto::bitsOf(a));
+        CHECK_NEAR(p[layer.cov[0]], 0.75f, 1e-6);
+        CHECK_NEAR(p[layer.cov[1]], 0.25f, 1e-6);
+        CHECK_NEAR(p[reduced->ch("R")], 0.5f, 1e-6);
+    });
+
     test("CG: Cryptomatte, Defocus, ZDefocus, ScanlineRender motion blur and vectors, VectorBlur", [] {
         auto dir = std::filesystem::temp_directory_path() / "strata_cg";
         std::filesystem::create_directories(dir);

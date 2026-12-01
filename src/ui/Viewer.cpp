@@ -194,8 +194,10 @@ void viewerResolutionCombo(ViewerState& v, const char* label) {
 void viewerUpload(ViewerState& v) {
     v.dirtyTexture = false;
     v.hasB = false;
-    const ImagePtr& img = v.res.image;
+    ImagePtr img = v.res.image;
     if (!img || img->bounds.empty()) return;
+    if (!v.cryptoLayer.empty())
+        if (auto preview = crypto::previewImage(*img, v.cryptoLayer, v.cryptoMatteList)) img = std::move(preview);
     const int W = img->bounds.width(), H = img->bounds.height(), n = img->nch();
     std::array<int, 4> m = displayChannels(*img, v);
     const bool direct = n == 4 && m[0] == 0 && m[1] == 1 && m[2] == 2 && m[3] == 3;
@@ -207,7 +209,7 @@ void viewerUpload(ViewerState& v) {
     // size (#96); this is half the bytes and no copy.
     const auto& hf = v.res.half;
     const bool wantB = v.compare != "off" && v.res.imageB && v.res.imageB->bounds == img->bounds;
-    if (!wantB && hf && hf->bounds == img->bounds && hf->channels == img->channels && hf->data.size() == (size_t)W * H * n) {
+    if (v.cryptoLayer.empty() && !wantB && hf && hf->bounds == img->bounds && hf->channels == img->channels && hf->data.size() == (size_t)W * H * n) {
         if (direct) {
             viewerUploadHalf(v.tex, v.texW, v.texH, W, H, hf->data.data());
             return;
@@ -892,6 +894,21 @@ static bool drawViewerPanel(App& app, UiState& ui, ViewerState& v, Node* vn, boo
                              v.res.format.height, r.node.c_str(), r.format.width, r.format.height, r.frame);
         }
     }
+    {
+        Node* cryptoNode = active && v.overlays && v.compare == "off" ? app.node(v.cryptoPreviewNode) : nullptr;
+        if (cryptoNode && (cryptoNode->type != "Cryptomatte" || !app.panelShown(cryptoNode->name) ||
+                          (nodeA != cryptoNode->name && (!cryptoNode->input(0) || nodeA != cryptoNode->input(0)->name))))
+            cryptoNode = nullptr;
+        const std::string layer = cryptoNode ? cryptoNode->params.str("layer", "cryptoobject") : "";
+        const std::string list = cryptoNode ? cryptoNode->params.str("matte_list", "") : "";
+        const std::string key = json::array({v.cryptoPreviewNode, layer, list}).dump();
+        if (key != v.cryptoBuiltWith) {
+            v.cryptoBuiltWith = key;
+            v.cryptoLayer = layer;
+            v.cryptoMatteList = list;
+            v.dirtyTexture = true;
+        }
+    }
     if (v.dirtyTexture) viewerUpload(v);
 
     // ---- 3D mode (Tab): its own toolbar and viewport
@@ -1543,6 +1560,17 @@ static bool drawViewerPanel(App& app, UiState& ui, ViewerState& v, Node* vn, boo
                            : pk.mode == "point"         ? "PICK POINT: click to place it   Esc: stop"
                            : pk.fromInput || gradeInput ? "PICK (input): click or drag over the screen   Esc: stop" : "PICK: click or drag   Esc: stop";
         dl->AddText(ImVec2(p0.x + 10, p1.y - 22), IM_COL32(255, 210, 120, 255), hint);
+    }
+
+    if (active && v.hovered && !v.cryptoLayer.empty() && res.image) {
+        const ImVec2 pixel = toImage(io.MousePos);
+        const int x = (int)std::floor(pixel.x * res.scale), y = (int)std::floor(pixel.y * res.scale);
+        const Image& image = *res.image;
+        float id;
+        if (image.bounds.contains(x, y) && crypto::topId(image.px(x, y), crypto::findLayer(image.channels, v.cryptoLayer), id)) {
+            const std::string name = v.cryptoLayer + ": " + crypto::nameFor(id);
+            dl->AddText(ImVec2(p0.x + 10, p0.y + 10), IM_COL32(255, 210, 120, 255), name.c_str());
+        }
     }
 
     // Roto shapes and tools (when a Roto node's properties are open): in the active viewer.

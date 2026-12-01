@@ -2,6 +2,7 @@
 #include "../core/Parallel.h"
 
 #include "../io/MovieIO.h"
+#include "Cryptomatte.h"
 
 #include <chrono>
 #include <mutex>
@@ -73,6 +74,8 @@ std::shared_ptr<Image> downsample(const Image& src, double s) {
     auto out = std::make_shared<Image>(ob, src.channels);
     const int n = src.nch();
     const float inv = 1.0f / (float)(f * f);
+    std::vector<crypto::Layer> cryptoLayers;
+    for (const auto& name : crypto::layerNames(src.channels)) cryptoLayers.push_back(crypto::findLayer(src.channels, name));
     // output rows in parallel (each reads its own f source rows)
     parallelFor(ob.height(), 8, [&](long r0, long r1) {
         std::vector<float> acc((size_t)ob.width() * n);
@@ -88,6 +91,35 @@ std::shared_ptr<Image> downsample(const Image& src, double s) {
             }
             float* o = out->row(oy);
             for (size_t i = 0; i < acc.size(); ++i) o[i] = acc[i] * inv;
+            // IDs are bit patterns, never averaged as floating-point numbers. Merge
+            // coverage by ID and keep the strongest ranks in each reduced pixel.
+            struct Rank { uint32_t bits; float id, coverage; };
+            std::vector<Rank> ranks;
+            for (const auto& layer : cryptoLayers)
+                for (int ox = ob.x1; ox < ob.x2; ++ox) {
+                    ranks.clear();
+                    for (int y = std::max(oy * f, b.y1); y < std::min((oy + 1) * f, b.y2); ++y)
+                        for (int x = std::max(ox * f, b.x1); x < std::min((ox + 1) * f, b.x2); ++x) {
+                            const float* p = src.px(x, y);
+                            for (size_t k = 0; k < layer.id.size(); ++k) {
+                                const float coverage = p[layer.cov[k]];
+                                if (!(coverage > 0) || !std::isfinite(coverage)) continue;
+                                const float id = p[layer.id[k]];
+                                const uint32_t bits = crypto::bitsOf(id);
+                                auto found = std::find_if(ranks.begin(), ranks.end(), [bits](const Rank& r) { return r.bits == bits; });
+                                if (found == ranks.end()) ranks.push_back({bits, id, coverage});
+                                else found->coverage += coverage;
+                            }
+                        }
+                    std::sort(ranks.begin(), ranks.end(), [](const Rank& a, const Rank& b) {
+                        return a.coverage != b.coverage ? a.coverage > b.coverage : a.bits < b.bits;
+                    });
+                    float* p = out->px(ox, oy);
+                    for (size_t k = 0; k < layer.id.size(); ++k) {
+                        p[layer.id[k]] = k < ranks.size() ? ranks[k].id : 0;
+                        p[layer.cov[k]] = k < ranks.size() ? ranks[k].coverage * inv : 0;
+                    }
+                }
         }
     });
     return out;
