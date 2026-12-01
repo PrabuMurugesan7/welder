@@ -30,6 +30,7 @@ inline constexpr const char* kNewIssuePage = "https://github.com/" WELDER_GITHUB
 // sorts before the plain version ("0.3.0-beta.1" < "0.3.0"), labels compare part by part.
 int compareVersions(const std::string& a, const std::string& b);
 const char* installedVersion();
+const char* displayVersion();
 
 struct Release {
     std::string version;   // "0.2.4" (the tag without its "v")

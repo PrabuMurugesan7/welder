@@ -1634,7 +1634,7 @@ void drawDialogs(App& app, UiState& ui) {
         ui.showAbout = false;
     }
     if (ImGui::BeginPopupModal("About Welder", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
-        ImGui::Text("Welder %s", STRATA_VERSION);
+        ImGui::Text("Welder %s", update::displayVersion());
         ImGui::TextDisabled("Open-source node-based compositor. 32-bit float, tiled, OpenFX.");
         if (ImGui::Button("Close")) ImGui::CloseCurrentPopup();
         ImGui::EndPopup();

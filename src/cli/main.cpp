@@ -21,6 +21,7 @@
 
 #include "gpu/Gpu.h"
 #include "../core/Brand.h"
+#include "../core/Update.h"
 #include "../core/Comp.h"
 #include "../core/Platform.h"
 #include "../core/NetPath.h"
@@ -478,6 +479,10 @@ int cmdInfo(const Args& a) {
 }  // namespace
 
 int main(int argc, char** argv) {
+    if (argc == 2 && std::string(argv[1]) == "--version") {
+        std::cout << "Welder " << update::displayVersion() << '\n';
+        return 0;
+    }
     strata::brand::aliasEnv();
     if (argc >= 2 && std::string(argv[1]) == "mcp") mcp::takeStdout();  // (before plugins can print)
     registerBuiltinNodes();

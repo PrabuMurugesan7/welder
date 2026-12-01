@@ -70,6 +70,10 @@ const char* installedVersion() {
 #endif
 }
 
+const char* displayVersion() {
+    return WELDER_DISPLAY_VERSION;
+}
+
 int compareVersions(const std::string& a, const std::string& b) {
     const Parsed x = parse(a), y = parse(b);
     if (!x.ok || !y.ok) return x.ok ? 1 : y.ok ? -1 : 0;  // something that isn't a version is the oldest
