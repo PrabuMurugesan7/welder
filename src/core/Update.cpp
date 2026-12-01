@@ -19,6 +19,7 @@ namespace {
 
 struct Parsed {
     bool ok = false;
+    long build = 0;
     std::vector<long> nums;             // 0.2.10 -> {0, 2, 10}
     std::vector<std::string> pre;       // "beta.1" -> {"beta", "1"}
 };
@@ -26,6 +27,14 @@ struct Parsed {
 Parsed parse(std::string v) {
     Parsed p;
     while (!v.empty() && std::isspace((unsigned char)v.front())) v.erase(v.begin());
+    if (v.rfind("pfx/", 0) == 0) {
+        const size_t sep = v.find("/build-", 4);
+        if (sep == std::string::npos) return p;
+        const std::string digits = v.substr(sep + 7);
+        if (digits.empty() || digits.size() > 9 || digits.find_first_not_of("0123456789") != std::string::npos) return p;
+        p.build = std::stol(digits);
+        v = v.substr(4, sep - 4);
+    }
     if (!v.empty() && (v[0] == 'v' || v[0] == 'V')) v.erase(0, 1);
     const size_t plus = v.find('+');  // build metadata: ignored
     if (plus != std::string::npos) v.resize(plus);
@@ -53,6 +62,18 @@ bool isNumber(const std::string& s) {
 
 }  // namespace
 
+const char* installedVersion() {
+#ifdef WELDER_UPDATE_VERSION
+    return WELDER_UPDATE_VERSION;
+#else
+    return STRATA_VERSION;
+#endif
+}
+
+const char* displayVersion() {
+    return WELDER_DISPLAY_VERSION;
+}
+
 int compareVersions(const std::string& a, const std::string& b) {
     const Parsed x = parse(a), y = parse(b);
     if (!x.ok || !y.ok) return x.ok ? 1 : y.ok ? -1 : 0;  // something that isn't a version is the oldest
@@ -76,7 +97,7 @@ int compareVersions(const std::string& a, const std::string& b) {
             return p < q ? -1 : 1;
         }
     }
-    return 0;
+    return (x.build > y.build) - (x.build < y.build);
 }
 
 bool parseReleases(const std::string& text, std::vector<Release>& out, std::string* err) {

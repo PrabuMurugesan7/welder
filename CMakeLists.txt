@@ -1,10 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
 project(welder VERSION 0.2.6 LANGUAGES C CXX)
-if(WIN32)  # the program icon and version details for both programs
-  enable_language(RC)
-  configure_file(src/ui/welder.rc.in ${CMAKE_BINARY_DIR}/welder.rc @ONLY)
-  set(WELDER_RC ${CMAKE_BINARY_DIR}/welder.rc)
-endif()
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -79,6 +74,7 @@ add_library(strata_core STATIC
   src/core/Expr.cpp
   src/core/NkExport.cpp
   src/core/Comp.cpp
+  src/core/Reference.cpp
   src/core/NetPath.cpp
   src/io/ExrIO.cpp
   src/io/ImageIO.cpp
@@ -99,6 +95,7 @@ add_library(strata_core STATIC
   src/nodes/PsychicNodes.cpp
   src/nodes/CreativeNodes.cpp
   src/nodes/CGNodes.cpp
+  src/nodes/RelightNode.cpp
   src/nodes/GroupNodes.cpp
   src/nodes/Cryptomatte.cpp
   src/nodes/NodeUtils.cpp
@@ -185,6 +182,34 @@ else()
   set(WELDER_VERSION_FULL "${PROJECT_VERSION}")
 endif()
 target_compile_definitions(strata_core PUBLIC STRATA_VERSION="${WELDER_VERSION_FULL}")
+# The GitHub repository this build belongs to: where Help > Check for Updates looks for releases and
+# where bug reports go. Team / studio builds set their own fork so artists aren't offered a build
+# without the team's changes (-DWELDER_GITHUB_REPO=owner/name).
+set(WELDER_GITHUB_REPO "anishsreedhar/welder" CACHE STRING "GitHub owner/name for updates and bug reports")
+target_compile_definitions(strata_core PUBLIC WELDER_GITHUB_REPO="${WELDER_GITHUB_REPO}")
+set(WELDER_DISPLAY_VERSION "${WELDER_VERSION_FULL}")
+set(WELDER_FILE_BUILD 0)
+if(WELDER_GITHUB_REPO STREQUAL "anishsreedhar/welder")
+  set(WELDER_PFX_BUILD "003" CACHE STRING "PFX package build number")
+  string(LENGTH "${WELDER_PFX_BUILD}" _pfx_build_digits)
+  if(NOT WELDER_PFX_BUILD MATCHES "^[0-9]+$" OR _pfx_build_digits GREATER 9)
+    message(FATAL_ERROR "WELDER_PFX_BUILD must contain a numeric build number of up to nine digits")
+  endif()
+  string(REGEX REPLACE "^0+([0-9])" "\\1" WELDER_FILE_BUILD "${WELDER_PFX_BUILD}")
+  if(WIN32 AND WELDER_FILE_BUILD GREATER 65535)
+    message(FATAL_ERROR "Windows file version components must fit in 16 bits")
+  endif()
+  set(WELDER_DISPLAY_VERSION "${WELDER_VERSION_FULL} / PFX Build ${WELDER_PFX_BUILD}")
+  set_property(SOURCE src/core/Update.cpp APPEND PROPERTY COMPILE_DEFINITIONS
+    WELDER_UPDATE_VERSION="pfx/${WELDER_VERSION_FULL}/build-${WELDER_PFX_BUILD}")
+endif()
+set_property(SOURCE src/core/Update.cpp APPEND PROPERTY COMPILE_DEFINITIONS
+  WELDER_DISPLAY_VERSION="${WELDER_DISPLAY_VERSION}")
+if(WIN32)
+  enable_language(RC)
+  configure_file(src/ui/welder.rc.in ${CMAKE_BINARY_DIR}/welder.rc @ONLY)
+  set(WELDER_RC ${CMAKE_BINARY_DIR}/welder.rc)
+endif()
 # dev builds find tools/python (the welder module for scripts) in the source tree
 set_source_files_properties(src/core/ScriptApi.cpp PROPERTIES COMPILE_DEFINITIONS WELDER_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
 
@@ -249,7 +274,22 @@ endif()
 # ---------------------------------------------------------------- OpenColorIO (colour management)
 # Build it with tools/build_ocio.sh, then configure with -DSTRATA_OCIO_DIR=<install dir>.
 set(STRATA_OCIO_DIR "" CACHE PATH "OpenColorIO install prefix (static, from tools/build_ocio.sh)")
-if(STRATA_OCIO_DIR)
+if(OpenColorIO_DIR)
+  # A packaged OCIO SDK provides its own compiler flags, import library and headers.
+  find_package(OpenColorIO 2.5 CONFIG REQUIRED)
+  target_link_libraries(strata_core PRIVATE OpenColorIO::OpenColorIO)
+  target_compile_definitions(strata_core PUBLIC STRATA_HAVE_OCIO=1)
+  get_target_property(_ocio_type OpenColorIO::OpenColorIO TYPE)
+  if(MSVC AND _ocio_type STREQUAL "SHARED_LIBRARY")
+    get_filename_component(_msvc_bin "${CMAKE_LINKER}" DIRECTORY)
+    add_custom_command(TARGET strata_core POST_BUILD
+      COMMAND ${CMAKE_COMMAND} "-DOCIO_DLL=$<TARGET_FILE:OpenColorIO::OpenColorIO>"
+              "-DDEST=$<TARGET_FILE_DIR:strata_core>" "-DDUMPBIN=${_msvc_bin}/dumpbin.exe"
+              -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/stage_ocio_windows.cmake"
+      VERBATIM)
+  endif()
+  message(STATUS "OCIO: using SDK at ${OpenColorIO_DIR}")
+elseif(STRATA_OCIO_DIR)
   set(_ocio_libs)
   # Static archives only: a shared lib that slips into the prefix (zlib installs libz.1.dylib on
   # macOS) would be linked by @rpath and the shipped app couldn't start on any other machine.
@@ -364,7 +404,7 @@ if(NOT MSVC)
 endif()
 
 # ---------------------------------------------------------------- CLI
-add_executable(welder src/cli/main.cpp ${WELDER_RC})
+add_executable(welder src/cli/main.cpp src/cli/Stress.cpp ${WELDER_RC})
 target_link_libraries(welder PRIVATE strata_core)
 
 # ---------------------------------------------------------------- tests
@@ -405,6 +445,8 @@ endif()
 
 find_package(Python3 COMPONENTS Interpreter)
 if(Python3_FOUND)
+  add_test(NAME stress_workspace
+           COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/stress_workspace.py $<TARGET_FILE:welder>)
   # the scripting API end to end: a Python script driving the command-line program
   add_test(NAME python_api
            COMMAND welder python tests/python_api_test.py ${CMAKE_BINARY_DIR}/python-api-test --python ${Python3_EXECUTABLE}
@@ -415,6 +457,9 @@ if(Python3_FOUND)
            WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
   add_test(NAME ml_worker
            COMMAND ${Python3_EXECUTABLE} -m unittest tests/test_ml_worker.py
+           WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
+  add_test(NAME ml_learnfix
+           COMMAND ${Python3_EXECUTABLE} -m unittest tests/test_ml_learnfix.py
            WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
   add_test(NAME ml_imagegen
            COMMAND ${Python3_EXECUTABLE} -m unittest tests/test_ml_imagegen.py

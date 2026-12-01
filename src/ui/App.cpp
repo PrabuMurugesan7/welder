@@ -398,7 +398,7 @@ void App::loadSettings() {
                 updateFound.notes = u.value("notes", std::string());
                 updateFound.published = u.value("published", std::string());
             }
-            if (update::compareVersions(updateFound.version, STRATA_VERSION) <= 0) updateFound = {};  // installed since
+            if (update::compareVersions(updateFound.version, update::installedVersion()) <= 0) updateFound = {};  // installed since
             cacheDirSetting = j.value("cache_dir", std::string());
             setCacheRoot(cacheDirSetting);
         }
@@ -3411,6 +3411,7 @@ bool App::newComp() {
                                    {"integer", color::kSrgbTexture}, {"display", ""}, {"view", ""}}}};
     edit([this, j](Comp&) {
         comp = Comp::fromJson(j, fs::current_path());
+        color::matchProjectSpaces(*comp);
         ++compRevision_;
         ++compLoads;
         selection.clear();

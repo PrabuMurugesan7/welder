@@ -759,7 +759,7 @@ void drawFileDialog(App& app, UiState& ui) {
             std::vector<std::pair<const char*, std::string>> presets = {
                 {"the types asked for", asked},
                 {"all files", ""},
-                {"images", "*.exr *.dpx *.tif *.tiff *.png *.jpg *.jpeg *.tga *.bmp *.hdr"},
+                {"images", "*.exr *.dpx *.cin *.tif *.tiff *.png *.jpg *.jpeg *.tga *.bmp *.hdr"},
                 {"movies", "*.mov *.mp4 *.mkv *.avi *.mxf *.m4v *.webm *.mts"},
                 {".nk scripts", "*.nk"},
                 {"Welder comps", "*.weld *.strata"}};

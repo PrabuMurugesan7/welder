@@ -14,6 +14,7 @@
 #include <thread>
 
 #include "../core/Comp.h"
+#include "../core/FrameList.h"
 #include "MatteToSpline.h"
 #include "../io/ExrIO.h"
 #include "../color/Color.h"
@@ -1872,6 +1873,72 @@ public:
     }
 };
 
+// ================================================================= LearnFix
+// Learn a fix from a few frames done by hand (src -> fixed: paint, a removal, a grade) and apply
+// it to every frame (strata_ml/tasks/learnfix.py). Train sends only the listed training frames of
+// src, fixed and mask; Apply sends every frame of src (and mask) with the trained model.
+class LearnFixNode : public MLNode {
+public:
+    int maxInputs() const override { return 3; }
+    std::string inputLabel(int i) const override { return i == 0 ? "src" : i == 1 ? "fixed" : "mask"; }
+    bool timeDependent() const override { return true; }
+    std::vector<std::string> slots() const override { return {"main", "apply"}; }
+    std::string slotLabel(const std::string& s) const override { return s == "main" ? "Train" : "Apply"; }
+    std::vector<int> trainingFrames(std::string* err = nullptr) const {
+        std::vector<double> fr;
+        std::vector<int> out;
+        const std::string text = params.str("training_frames", "");
+        if (text.empty()) {
+            if (err) *err = "list the frames you fixed by hand in 'training frames' (e.g. 1001,1040,1090)";
+            return out;
+        }
+        if (!parseFrameList(text, fr, err)) return out;
+        for (double f : fr) out.push_back((int)std::lround(f));
+        std::sort(out.begin(), out.end());
+        out.erase(std::unique(out.begin(), out.end()), out.end());
+        if (out.size() > 200 && err) *err = "that's a lot of training frames: a handful of well-chosen ones is enough";
+        return out;
+    }
+    void render(RenderArgs& a, Image& out) override {
+        copyInput(a, out, input(0));
+        const int r = out.ch("R"), g = out.ch("G"), b = out.ch("B");
+        const std::string view = params.str("view", "result");
+        if (view == "source") return;
+        if (view == "result" && fillFromOutput(a, out, "apply", "rgba", {{r, 0}, {g, 1}, {b, 2}})) return;
+        // before Apply (or 'training check'): the model's result on the training frames
+        fillFromOutput(a, out, "main", "rgba", {{r, 0}, {g, 1}, {b, 2}});
+    }
+    JobSpec spec(const std::string& slot, Engine& e) override {
+        JobSpec s;
+        if (slot == "apply") {
+            auto [a, b] = range(e);
+            s.first = a;
+            s.last = b;
+            s.task = "learnfix_apply";
+            s.inputs = {{"src", 0, true}, {"mask", 2, false}};
+            const std::string tr = result("main");
+            if (tr.empty()) s.error = "train it first";
+            s.params = pick(params, {{"tile", 512}});
+            s.params["model_job"] = tr;  // also makes Apply run again after training again
+            if (!input(0)) s.error = "connect the plate to src";
+            return s;
+        }
+        std::string err;
+        const auto frames = trainingFrames(&err);
+        s.task = "learnfix_train";
+        s.first = frames.empty() ? 1 : frames.front();
+        s.last = frames.empty() ? 1 : frames.back();
+        InputSpec src{"src", 0, true}, fixed{"fixed", 1, true}, mask{"mask", 2, false};
+        src.frames = fixed.frames = mask.frames = frames;
+        s.inputs = {src, fixed, mask};
+        s.params = pick(params, {{"steps", 1500}, {"crop", 128}, {"batch", 8}, {"size", "medium"}, {"lr", 0.001}, {"seed", 1}});
+        if (!err.empty()) s.error = err;
+        else if (!input(0)) s.error = "connect the plate to src";
+        else if (!input(1)) s.error = "connect the hand-fixed version to fixed (e.g. your RotoPaint)";
+        return s;
+    }
+};
+
 }  // namespace
 
 CorridorKeyFolderStatus corridorKeyFolderStatus(Node* n) {
@@ -2076,5 +2143,6 @@ void registerMLNodes() {
     r.add("CorridorKey", [] { return std::make_unique<mlnodes::CorridorKeyNode>(); });
     r.add("TrackMask", [] { return std::make_unique<mlnodes::TrackMaskNode>(); });
     r.add("NeRF", [] { return std::make_unique<mlnodes::NeRFNode>(); });
+    r.add("LearnFix", [] { return std::make_unique<mlnodes::LearnFixNode>(); });
 }
 }  // namespace strata

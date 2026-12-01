@@ -170,13 +170,13 @@ double nowSeconds() {
 // The release the banner offers ("" version: none): newer than this build and than a skipped one.
 const update::Release* offeredUpdate(const App& app) {
     const update::Release& f = app.updateFound;
-    if (f.version.empty() || update::compareVersions(f.version, STRATA_VERSION) <= 0) return nullptr;
+    if (f.version.empty() || update::compareVersions(f.version, update::installedVersion()) <= 0) return nullptr;
     if (!app.updateSkip.empty() && update::compareVersions(f.version, app.updateSkip) <= 0) return nullptr;
     return &f;
 }
 
 void startUpdateCheck(App& app) {
-    app.updateChecker.start(STRATA_VERSION, cacheDir("tmp"));
+    app.updateChecker.start(update::installedVersion(), cacheDir("tmp"));
 }
 
 // Each frame: the startup check (once, at most every 12 hours) and a finished check's result.
@@ -190,12 +190,12 @@ void tickUpdates(App& app, UiState& ui) {
         const auto rels = app.updateChecker.releases();
         app.updateChecker.reset();
         app.updateLastCheck = nowSeconds();
-        app.updateFound = update::newestAfter(rels, STRATA_VERSION);
+        app.updateFound = update::newestAfter(rels, update::installedVersion());
         app.saveSettings();
         if (ui.updateManual) {
             ui.updateManual = false;
             if (!app.updateFound.version.empty()) ui.showUpdate = true;  // asked: shown even if it was skipped
-            else app.message(std::string("Welder ") + STRATA_VERSION + " is the newest version");
+            else app.message(std::string("Welder ") + update::installedVersion() + " is the newest version");
         } else if (offeredUpdate(app)) {
             app.message("Welder " + app.updateFound.version + " is available: click \"Update available\" at the top right");
         }
@@ -222,7 +222,7 @@ void drawUpdateDialog(App& app, UiState& ui) {
         ImGui::EndPopup();
         return;
     }
-    ImGui::Text("Welder %s is available. You have %s.", r.version.c_str(), STRATA_VERSION);
+    ImGui::Text("Welder %s is available. You have %s.", r.version.c_str(), update::installedVersion());
     if (r.published.size() >= 10) ImGui::TextDisabled("Released %s", r.published.substr(0, 10).c_str());
     if (!r.notes.empty()) {
         ImGui::SeparatorText("What's new");
@@ -599,7 +599,7 @@ void drawMenuBar(App& app, UiState& ui) {
         }
         if (ImGui::MenuItem("Keyboard Shortcuts")) ui.showShortcuts = true;
         ImGui::Separator();
-        if (ImGui::MenuItem("Report a Bug...")) ml::openFolder("https://github.com/weldereffects/welder/issues/new/choose");
+        if (ImGui::MenuItem("Report a Bug...")) ml::openFolder(update::kNewIssuePage);
         if (ImGui::IsItemHovered()) ImGui::SetTooltip("Opens Welder's issue page on GitHub (Welder %s)", STRATA_VERSION);
         if (ImGui::MenuItem("Open Crash Reports Folder")) {
             std::error_code ec;
@@ -613,7 +613,7 @@ void drawMenuBar(App& app, UiState& ui) {
             ui.updateManual = true;
             startUpdateCheck(app);
         }
-        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Asks GitHub whether there is a newer Welder than %s", STRATA_VERSION);
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Asks GitHub whether there is a newer Welder than %s", update::installedVersion());
         if (ImGui::MenuItem("About Welder")) ui.showAbout = true;
         ImGui::EndMenu();
     }
@@ -627,7 +627,7 @@ void drawMenuBar(App& app, UiState& ui) {
         ImGui::PushStyleColor(ImGuiCol_Text, ImGui::ColorConvertU32ToFloat4(themeAccent()));
         if (ImGui::MenuItem(label.c_str())) ui.showUpdate = true;
         ImGui::PopStyleColor();
-        if (ImGui::IsItemHovered()) ImGui::SetTooltip("You have %s. Click for what's new and the download", STRATA_VERSION);
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("You have %s. Click for what's new and the download", update::installedVersion());
     }
     ImGui::SameLine(ImGui::GetWindowWidth() - w - 16);
     ImGui::TextDisabled("%s", title.c_str());
@@ -1634,7 +1634,7 @@ void drawDialogs(App& app, UiState& ui) {
         ui.showAbout = false;
     }
     if (ImGui::BeginPopupModal("About Welder", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
-        ImGui::Text("Welder %s", STRATA_VERSION);
+        ImGui::Text("Welder %s", update::displayVersion());
         ImGui::TextDisabled("Open-source node-based compositor. 32-bit float, tiled, OpenFX.");
         if (ImGui::Button("Close")) ImGui::CloseCurrentPopup();
         ImGui::EndPopup();

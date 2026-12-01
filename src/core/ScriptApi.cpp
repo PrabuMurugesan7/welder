@@ -1,3 +1,4 @@
+#include "Reference.h"
 #include "ScriptApi.h"
 #include "Deep.h"
 
@@ -475,6 +476,19 @@ json ScriptApi::call(const std::string& method, const json& p) {
         if (!c.setInput(n, idx, src, &err)) fail("ValueError", err.empty() ? "cannot connect that input" : err);
         host_.changed(nullptr);
         return nullptr;
+    }
+    // referenced groups (Reference.h): reload from the shared file, publish the next version, make local
+    if (method == "group.reload" || method == "group.publish" || method == "group.make_local") {
+        Node* n = node(p);
+        if (n->type != "Group") fail("ValueError", n->name + " is not a Group");
+        std::string err, path;
+        int version = 0;
+        if (method == "group.reload" && !refs::reload(comp(), n, &err)) fail("RuntimeError", err);
+        if (method == "group.publish" && !refs::publish(comp(), n, &path, &version, &err)) fail("RuntimeError", err);
+        if (method == "group.make_local") refs::makeLocal(n);
+        host_.changed(nullptr);
+        return {{"version", method == "group.publish" ? version : (int)n->params.num("ref_loaded", 0)},
+                {"file", method == "group.publish" ? path : n->params.str("ref_loaded_file")}};
     }
     if (method == "node.set_position") {
         Node* n = node(p);

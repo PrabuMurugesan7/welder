@@ -903,7 +903,7 @@ IF WELDER WON'T START
   start Welder-safe-mode.bat (no splash screen, no floating panel windows,
   the default layout). Welder also starts in safe mode by itself when the
   last start didn't finish. If it closes with a crash report, please attach
-  the report to an issue at github.com/weldereffects/welder/issues. Reports
+  the report to an issue at github.com/@REPO@/issues. Reports
   are in %APPDATA%\Welder\crashes. Also install the latest graphics driver
   from NVIDIA, AMD or Intel: the one Windows Update installs is often older.
 

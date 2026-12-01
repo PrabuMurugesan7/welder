@@ -37,7 +37,7 @@ float linearToSrgb(float v) {
 bool isSupportedImagePath(const std::string& path) {
     std::string e = ext(path);
     return e == ".exr" || e == ".png" || e == ".jpg" || e == ".jpeg" || e == ".tga" || e == ".bmp" || e == ".hdr" ||
-           e == ".dpx" || e == ".tif" || e == ".tiff" || e == ".psd" || e == ".psb";
+           e == ".dpx" || e == ".cin" || e == ".tif" || e == ".tiff" || e == ".psd" || e == ".psb";
 }
 
 bool writesFloat(const std::string& path, const WriteOptions& o) {
@@ -47,7 +47,7 @@ bool writesFloat(const std::string& path, const WriteOptions& o) {
 
 int defaultBitDepth(const std::string& path) {
     std::string e = ext(path);
-    if (e == ".dpx") return 10;
+    if (e == ".dpx" || e == ".cin") return 10;
     if (e == ".tif" || e == ".tiff") return 16;
     if (e == ".exr" || e == ".hdr") return 32;
     return 8;
@@ -81,7 +81,7 @@ ExrFile readImage(const std::string& path, const ReadOptions& o) {
     if (e == ".exr") return readExr(path);
     if (isPsdPath(path)) return readPsd(path, o);
     if (!isSupportedImagePath(path)) throw RenderError("unsupported image format: " + path);
-    raster::Raster r = e == ".dpx" ? raster::readDpx(path) : e == ".tif" || e == ".tiff" ? raster::readTiff(path) : readStb(path);
+    raster::Raster r = e == ".dpx" ? raster::readDpx(path) : e == ".cin" ? raster::readCineon(path) : e == ".tif" || e == ".tiff" ? raster::readTiff(path) : readStb(path);
     return fromRaster(r, o);
 }
 
@@ -201,6 +201,7 @@ void writeImage(const std::string& path, const Image& src, const Format& fmt, co
     raster::Raster r = toRaster(src, fmt, o, e != ".jpg" && e != ".jpeg" && e != ".hdr", !writesFloat(path, o));
     int bits = o.bitDepth ? o.bitDepth : defaultBitDepth(path);
 
+    if (e == ".cin") { raster::writeCineon(path, r, bits == 8 || bits == 16 ? bits : 10); return; }
     if (e == ".dpx") { raster::writeDpx(path,r,bits,o.fps,o.dpxBigEndian,o.dpxFill,o.dpxTransfer); return; }
     if (e == ".tif" || e == ".tiff") { raster::writeTiff(path, r, bits, o.tiffCompression); return; }
     if (e == ".hdr") {

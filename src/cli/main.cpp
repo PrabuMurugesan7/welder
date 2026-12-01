@@ -21,6 +21,7 @@
 
 #include "gpu/Gpu.h"
 #include "../core/Brand.h"
+#include "../core/Update.h"
 #include "../core/Comp.h"
 #include "../core/Platform.h"
 #include "../core/NetPath.h"
@@ -34,6 +35,8 @@
 
 using namespace strata;
 
+namespace strata::stress { int run(int argc, char** argv, int start); }
+
 namespace {
 
 void usage() {
@@ -45,6 +48,7 @@ void usage() {
                  "  welder nk     <comp.weld> [-o shot.nk]   (export to a .nk script)\n"
                  "  welder bench  <comp.weld> <Node> [EditedNode] [-f frame]\n"
                  "  welder gpu-bench [4096x2160] [-t threads]   (everyday nodes: CPU vs GPU)\n"
+                 "  welder stress [--size 4096x2160] [--layers 6] [--frames 10] [--minutes N] [--plates seq.####.exr]   (stability test)\n"
                  "  welder python <script.py> [--comp shot.weld] [--python exe] [script args...]\n"
                  "  welder mcp    [--headless] [--comp shot.weld] [--http port]   (MCP server for AI clients, docs/MCP.md)\n"
                  "  welder types\n"
@@ -475,6 +479,10 @@ int cmdInfo(const Args& a) {
 }  // namespace
 
 int main(int argc, char** argv) {
+    if (argc == 2 && std::string(argv[1]) == "--version") {
+        std::cout << "Welder " << update::displayVersion() << '\n';
+        return 0;
+    }
     strata::brand::aliasEnv();
     if (argc >= 2 && std::string(argv[1]) == "mcp") mcp::takeStdout();  // (before plugins can print)
     registerBuiltinNodes();
@@ -484,6 +492,7 @@ int main(int argc, char** argv) {
     try {
         if (cmd == "python") return cmdPython(argc, argv);  // (its arguments are the script's)
         if (cmd == "mcp") return cmdMcp(argc, argv);
+        if (cmd == "stress") return stress::run(argc, argv, 2);
         Args a = parseArgs(argc, argv, 2);
         if (!a.pathMappings.empty()) {
             std::ifstream mappings(a.pathMappings);

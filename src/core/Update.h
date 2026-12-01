@@ -16,12 +16,21 @@
 
 namespace strata::update {
 
-inline constexpr const char* kReleasesApi = "https://api.github.com/repos/weldereffects/welder/releases?per_page=10";
-inline constexpr const char* kReleasesPage = "https://github.com/weldereffects/welder/releases";
+#ifndef WELDER_GITHUB_REPO
+#define WELDER_GITHUB_REPO "anishsreedhar/welder"  // set by CMake (WELDER_GITHUB_REPO)
+#endif
+// The repository this build belongs to (a team's fork checks its own releases, not upstream's).
+inline constexpr const char* kRepo = WELDER_GITHUB_REPO;
+inline constexpr const char* kReleasesApi = "https://api.github.com/repos/" WELDER_GITHUB_REPO "/releases?per_page=10";
+inline constexpr const char* kReleasesPage = "https://github.com/" WELDER_GITHUB_REPO "/releases";
+inline constexpr const char* kIssuesPage = "https://github.com/" WELDER_GITHUB_REPO "/issues";
+inline constexpr const char* kNewIssuePage = "https://github.com/" WELDER_GITHUB_REPO "/issues/new/choose";
 
 // <0: a is older than b, 0: the same, >0: a is newer. "v0.2.10" > "0.2.9"; a pre-release label
 // sorts before the plain version ("0.3.0-beta.1" < "0.3.0"), labels compare part by part.
 int compareVersions(const std::string& a, const std::string& b);
+const char* installedVersion();
+const char* displayVersion();
 
 struct Release {
     std::string version;   // "0.2.4" (the tag without its "v")

@@ -193,7 +193,7 @@ void report(const char* what, EXCEPTION_POINTERS* ep, CONTEXT* ctx) {
     writeDump(ep, path);
     if (gDialog && !path.empty()) {
         std::string msg = gApp + " ran into a problem and has to close.\n\nA crash report was saved here:\n" + path +
-                          "\n\nPlease attach it to an issue at github.com/weldereffects/welder/issues. If it happens every time "
+                          "\n\nPlease attach it to an issue at github.com/" WELDER_GITHUB_REPO "/issues. If it happens every time "
                           "you start " + gApp + ", the next start will use safe mode.";
         MessageBoxA(nullptr, msg.c_str(), (gApp + " crashed").c_str(), MB_OK | MB_ICONERROR | MB_TOPMOST | MB_SETFOREGROUND);
     }

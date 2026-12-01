@@ -148,7 +148,7 @@ public:
         if(cs=="default"){
             cs=isFloatFile(p)?color::workingOf(comp):color::defaultIntegerSpace(comp);
             if(movie::isMoviePath(p)){const auto transfer=movie::probe(p).transfer;if(!transfer.empty())cs=transfer;}
-            else{std::string ext=std::filesystem::path(p).extension().string();for(char& c:ext)c=(char)std::tolower((unsigned char)c);if(ext==".dpx"){std::ifstream f(p,std::ios::binary);f.seekg(801);char transfer=0;if(f.get(transfer)){if(transfer==1 || transfer==3)cs="Cineon";else if(transfer==2)cs="linear";else if(transfer==6)cs="rec709";}}}
+            else{std::string ext=std::filesystem::path(p).extension().string();for(char& c:ext)c=(char)std::tolower((unsigned char)c);if(ext==".cin")cs="Cineon";else if(ext==".dpx"){std::ifstream f(p,std::ios::binary);f.seekg(801);char transfer=0;if(f.get(transfer)){if(transfer==1 || transfer==3)cs="Cineon";else if(transfer==2)cs="linear";else if(transfer==6)cs="rec709";}}}
         }
         if (cs == color::workingOf(comp)) return isFloatFile(p) ? "" : cs;
         return cs;
@@ -858,7 +858,7 @@ public:
             std::string working = color::workingOf(comp);
             if(cs=="default"){
                 std::string ext=std::filesystem::path(p).extension().string();for(char& c:ext)c=(char)std::tolower((unsigned char)c);
-                cs=fl?working:movie::isMoviePath(p)?"Gamma2.2":ext==".dpx"?"Cineon":color::defaultIntegerSpace(comp);
+                cs=fl?working:movie::isMoviePath(p)?"Gamma2.2":ext==".dpx" || ext==".cin"?"Cineon":color::defaultIntegerSpace(comp);
                 if(ext==".dpx" && params.str("dpx_transfer","auto")=="auto")o.dpxTransfer=1;
             }
             if(o.aces)cs="ACES2065-1";
