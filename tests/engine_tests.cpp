@@ -8257,8 +8257,14 @@ Connections:  {
             beauty.px(x, y)[1] = beauty.px(x, y)[3] = 1;
         }
         CHECK_NEAR(downsample(beauty, 0.5)->at(0, 0, 0), 5.f, 1e-6);
-        crypto::registerMetadata({{"cryptomatte/custom/name", "RendererIds"}});
-        CHECK(crypto::layerNames({"RendererIds00.R", "RendererIds00.G"}) == std::vector<std::string>{"RendererIds"});
+        const auto declared = crypto::declaredLayers(json{{"exr/cryptomatte/custom/name", "beauty"}});
+        CHECK(crypto::layerNames(beauty.channels, declared) == std::vector<std::string>{"beauty"});
+        CHECK_NEAR(downsample(beauty, 0.5, declared)->at(0, 0, 0), 6.f, 1e-6);
+        crypto::registerMetadata({{"cryptomatte/custom/name", "beauty"}});
+        CHECK(crypto::layerNames(beauty.channels).empty());
+        CHECK_NEAR(downsample(beauty, 0.5)->at(0, 0, 0), 5.f, 1e-6);
+        CHECK(crypto::hasRankedChannels(beauty.channels));
+        CHECK(!crypto::hasRankedChannels(rgbaChannels()));
         Image src(Box(0, 0, 2, 2), channels);
         const float a = crypto::idOf("A"), b = crypto::idOf("B");
         for (int y = 0; y < 2; ++y)

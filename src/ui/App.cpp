@@ -1325,7 +1325,7 @@ void App::storeFrame(const ViewResult& r, uint64_t gen, double scale, const Box&
     // (WELDER_FLOAT_FRAME_CACHE=1: full floats, as before - for comparisons)
     static const bool asFloat = std::getenv("WELDER_FLOAT_FRAME_CACHE") != nullptr;
     CachedFrame cf{r, nullptr, nullptr, gen, scale, region, compare, 0, r.content};
-    const auto hasIds = [](const ImagePtr& im) { return im && !crypto::layerNames(im->channels).empty(); };
+    const auto hasIds = [](const ImagePtr& im) { return im && crypto::hasRankedChannels(im->channels); };
     if (!asFloat && !hasIds(r.image) && !hasIds(r.imageB)) {
         cf.image = HalfImage::pack(r.image);
         cf.imageB = HalfImage::pack(r.imageB);

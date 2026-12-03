@@ -66,7 +66,7 @@ MaskMix MaskMix::setup(RenderArgs& a, Node* self, int maskInput) {
 
 static inline int floorDiv(int a, int b) { return a >= 0 ? a / b : -((-a + b - 1) / b); }
 
-std::shared_ptr<Image> downsample(const Image& src, double s) {
+std::shared_ptr<Image> downsample(const Image& src, double s, const std::vector<std::string>& declaredCrypto) {
     int f = std::max(1, (int)std::lround(1.0 / s));
     if (f == 1 || src.bounds.empty()) return std::make_shared<Image>(src);
     const Box& b = src.bounds;
@@ -75,7 +75,7 @@ std::shared_ptr<Image> downsample(const Image& src, double s) {
     const int n = src.nch();
     const float inv = 1.0f / (float)(f * f);
     std::vector<crypto::Layer> cryptoLayers;
-    for (const auto& name : crypto::layerNames(src.channels)) cryptoLayers.push_back(crypto::findLayer(src.channels, name));
+    for (const auto& name : crypto::layerNames(src.channels, declaredCrypto)) cryptoLayers.push_back(crypto::findLayer(src.channels, name));
     // output rows in parallel (each reads its own f source rows)
     parallelFor(ob.height(), 8, [&](long r0, long r1) {
         std::vector<float> acc((size_t)ob.width() * n);

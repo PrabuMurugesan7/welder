@@ -114,7 +114,6 @@ bool entryId(const std::string& e, float& id) {
 namespace {
 std::mutex gM;
 std::map<uint32_t, std::pair<std::string, std::string>> gNames;  // id bits -> (name, layer)
-std::set<std::string> gLayers;  // layer names identified by Cryptomatte header metadata
 }  // namespace
 
 void registerMetadata(const std::map<std::string, std::string>& md) {
@@ -123,11 +122,6 @@ void registerMetadata(const std::map<std::string, std::string>& md) {
     for (auto& [k, v] : md)
         if (k.rfind("cryptomatte/", 0) == 0 && k.size() > 5 && k.compare(k.size() - 5, 5, "/name") == 0)
             layerOf[k.substr(12, k.size() - 17)] = v;
-    {
-        std::lock_guard<std::mutex> lock(gM);
-        for (const auto& [key, layer] : layerOf)
-            if (!layer.empty()) gLayers.insert(layer);
-    }
     for (auto& [k, v] : md) {
         if (k.rfind("cryptomatte/", 0) != 0 || k.size() < 9 || k.compare(k.size() - 9, 9, "/manifest") != 0) continue;
         std::string key = k.substr(12, k.size() - 21);
@@ -234,18 +228,35 @@ bool topId(const float* px, const Layer& L, float& id) {
     return any;
 }
 
-std::vector<std::string> layerNames(const ChannelSet& cs) {
+std::vector<std::string> declaredLayers(const nlohmann::json& metadata) {
+    std::vector<std::string> layers;
+    for (const auto& [key, value] : metadata.items()) {
+        if ((key.rfind("exr/cryptomatte/", 0) == 0 || key.rfind("cryptomatte/", 0) == 0) &&
+            key.compare(key.size() - 5, 5, "/name") == 0 && value.is_string())
+            layers.push_back(value.get<std::string>());
+    }
+    return layers;
+}
+
+bool hasRankedChannels(const ChannelSet& cs) {
+    for (const auto& name : cs) {
+        const auto dot = name.rfind('.');
+        if (dot > 2 && dot != std::string::npos && name.compare(dot - 2, 2, "00") == 0 &&
+            !layerAt(cs, name.substr(0, dot - 2)).id.empty()) return true;
+    }
+    return false;
+}
+
+std::vector<std::string> layerNames(const ChannelSet& cs, const std::vector<std::string>& declared) {
     std::vector<std::string> names;
     for (const auto& channel : cs) {
         const auto dot = channel.rfind('.');
         if (dot == std::string::npos || dot < 3 || channel.compare(dot - 2, 2, "00") != 0) continue;
         const std::string prefix = channel.substr(0, dot - 2);
         const std::string normalized = normName(prefix);
-        bool isCrypto = normalized.find("crypto") != std::string::npos || normalized == "actorhitproxymask";
-        if (!isCrypto) {
-            std::lock_guard<std::mutex> lock(gM);
-            isCrypto = gLayers.count(prefix) != 0;
-        }
+        const auto tail = normalized.substr(normalized.rfind('.') + 1);
+        const bool isCrypto = tail.rfind("crypto", 0) == 0 || tail == "actorhitproxymask" ||
+                              std::find(declared.begin(), declared.end(), prefix) != declared.end();
         if (!isCrypto) continue;  // numbered beauty/AOV layers must still filter as image data
         if (std::find(names.begin(), names.end(), prefix) == names.end() && !layerAt(cs, prefix).id.empty())
             names.push_back(prefix);

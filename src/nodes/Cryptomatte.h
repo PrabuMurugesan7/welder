@@ -12,6 +12,7 @@
 #include <vector>
 
 #include "../core/Image.h"
+#include "nlohmann/json_fwd.hpp"
 
 namespace strata::crypto {
 
@@ -36,7 +37,10 @@ struct Layer {
 };
 Layer findLayer(const ChannelSet& cs, const std::string& layer);
 // Actual ranked layer names, including renderer-specific names such as ActorHitProxyMask.
-std::vector<std::string> layerNames(const ChannelSet& cs);
+std::vector<std::string> declaredLayers(const nlohmann::json& metadata);
+std::vector<std::string> layerNames(const ChannelSet& cs, const std::vector<std::string>& declared = {});
+// A merged or disk-cached image can carry custom IDs without the originating header.
+bool hasRankedChannels(const ChannelSet& cs);
 // A display-only RGBA image. Never changes the input, its IDs or the keyer's output.
 ImagePtr previewImage(const Image& src, const std::string& layer, const std::string& matteList);
 // The id covering pixel `px` most (0 coverage: none).

@@ -62,7 +62,7 @@ inline float lerpf(float a, float b, float t) { return a + (b - a) * t; }
 
 // Box-filter `src` down to render scale `s` (s = 1/2, 1/4, ...). Pixel (x, y)
 // of the result averages the full-res pixels [x/s, (x+1)/s) x [y/s, (y+1)/s).
-std::shared_ptr<Image> downsample(const Image& src, double s);
+std::shared_ptr<Image> downsample(const Image& src, double s, const std::vector<std::string>& declaredCrypto = {});
 
 // out[idx] = the sum of w * a gaussian blur of `src` (classic sizes sx, sy: full width at half
 // maximum) on the channels idx (indices into out's channels; src's are matched by name), over

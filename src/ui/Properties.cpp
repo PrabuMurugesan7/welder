@@ -2176,9 +2176,11 @@ void knobBody(Ctx& c, const KnobDef& k) {
         }
         std::vector<std::string> opts = k.options.empty() ? c.node->knobChoices(k.name) : k.options;
         if (c.node->type == "Cryptomatte" && k.name == "layer") {
-            if (Node* in = c.node->input(0))
-                for (const auto& layer : crypto::layerNames(c.app.nodeInfo(in->name).channels))
+            if (Node* in = c.node->input(0)) {
+                const auto info = c.app.nodeInfo(in->name);
+                for (const auto& layer : crypto::layerNames(info.channels, crypto::declaredLayers(info.metadata)))
                     if (std::find(opts.begin(), opts.end(), layer) == opts.end()) opts.push_back(layer);
+            }
             if (std::find(opts.begin(), opts.end(), cur) == opts.end()) opts.push_back(cur);
         }
         if (((c.node->type == "ColorCorrect" || c.node->type=="Grade") && (k.name == "mask_channel" || k.name == "unpremult")) || (c.node->type == "Merge" && k.name == "mask_channel")) {
