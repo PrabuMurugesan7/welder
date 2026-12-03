@@ -551,6 +551,18 @@ int main(int argc, char** argv) {
         c->find("W2")->execute(e, 1001);  // a DPX read and written again keeps its timecode
         CHECK(raster::dpxTimecode(d + "/b.1001.dpx").timecode == "10:00:00:00");
         CHECK(raster::dpxTimecode(d + "/missing.dpx").timecode.empty());
+        j["nodes"][1]["params"] = {{"startcode", "00:00:59;59"}, {"fps", 60000.0 / 1001}};
+        j["nodes"][2]["params"]["file"] = d + "/drop.####.dpx";
+        j["nodes"][3]["params"]["file"] = d + "/drop.####.exr";
+        auto drop = Comp::fromJson(j, dir);
+        for (double f : {1001.0, 1002.0}) {
+            drop->find("W")->execute(e, f);
+            drop->find("WE")->execute(e, f);
+            const auto label = f == 1001 ? "00:00:59;59" : "00:01:00;04";
+            const auto stem = d + "/drop." + std::to_string(int(f));
+            CHECK(raster::dpxTimecode(stem + ".dpx").timecode == label);
+            CHECK(readExrHeader(stem + ".exr").attributes.value("timeCode", "") == label);
+        }
         if (movie::available()) {  // a movie's start timecode, and each frame's
             json m = json::parse(R"({
                 "format": {"width": 16, "height": 8}, "frame_range": [1, 3], "fps": 24,
@@ -567,6 +579,16 @@ int main(int argc, char** argv) {
             w->finishExecute(true);
             CHECK(movie::probe(d + "/m.mov").timecode == "01:00:10:00");
             CHECK(mc->find("R")->metadata(3).value("timecode", "") == "01:00:10:02");
+            m["fps"] = 30000.0 / 1001;
+            m["nodes"][1]["params"] = {{"startcode", "00:00:59;29"}, {"fps", 30000.0 / 1001}};
+            m["nodes"][2]["params"]["file"] = m["nodes"][3]["params"]["file"] = d + "/drop.mov";
+            auto dfMovie = Comp::fromJson(m, dir);
+            w = dfMovie->find("W");
+            w->beginExecute(e, 1, 3);
+            for (double f : {1.0, 2.0, 3.0}) w->execute(e, f);
+            w->finishExecute(true);
+            CHECK(movie::probe(d + "/drop.mov").timecode == "00:00:59;29");
+            CHECK(dfMovie->find("R")->metadata(2).value("timecode", "") == "00:01:00;02");
         }
     });
     test("OpenImageIO fallback: a Read opens formats Welder has no reader for (R1)", [] {

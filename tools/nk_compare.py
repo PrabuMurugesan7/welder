@@ -61,6 +61,10 @@ def find_shots(root, only):
             name = os.path.relpath(folder, root).replace(os.sep, "/")
             if not only or name in only or os.path.basename(folder) in only:
                 shots.append((name, folder, os.path.join(folder, nks[0])))
+    if shots and shots[0][0] == ".":
+        root_name = os.path.basename(root)
+        if root_name and not any(s[0].split("/")[0] == root_name for s in shots[1:]):
+            shots[0] = (root_name, *shots[0][1:])
     return shots
 
 
