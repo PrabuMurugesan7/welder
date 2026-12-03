@@ -9,6 +9,9 @@ __pycache__/
 models/rife/
 build-linux/
 build-macos-*/
+build-oiio/
+build-win-oiio/
+nk-compare-results/
 
 # never commit local credentials or per-person settings
 .claude/settings.local.json

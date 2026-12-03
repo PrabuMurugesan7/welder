@@ -107,6 +107,13 @@ std::unique_ptr<Comp> Comp::fromJson(const json& j, const std::filesystem::path&
             c->project.inPoint = p["in_out"][0].get<double>();
             c->project.outPoint = p["in_out"][1].get<double>();
         }
+        if (p.contains("audio") && p["audio"].is_object()) {
+            const auto& a = p["audio"];
+            c->project.audioFile = a.value("file", "");
+            c->project.audioStart = a.value("start", 1.0);
+            c->project.audioGainDb = a.value("gain_db", 0.0);
+            c->project.audioMute = a.value("mute", false);
+        }
     }
     if (j.contains("frame_range") && j["frame_range"].size() == 2) {
         c->firstFrame = j["frame_range"][0].get<double>();
@@ -229,6 +236,9 @@ json Comp::toJson() const {
     if (project.hasInOut) p["in_out"] = {project.inPoint, project.outPoint};
     if (project.timelineRange != "global" || project.customFirst != 1 || project.customLast != 100)
         p["timeline"] = {{"range", project.timelineRange}, {"custom", {project.customFirst, project.customLast}}};
+    if (!project.audioFile.empty())
+        p["audio"] = {{"file", project.audioFile}, {"start", project.audioStart}, {"gain_db", project.audioGainDb},
+                      {"mute", project.audioMute}};
     if (!p.empty()) j["project"] = p;
     j["nodes"] = json::array();
     for (auto& n : nodes) {

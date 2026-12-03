@@ -81,6 +81,8 @@ add_library(strata_core STATIC
   src/io/PsdIO.cpp
   src/io/RasterIO.cpp
   src/io/MovieIO.cpp
+  src/io/OiioIO.cpp
+  src/io/Compare.cpp
   src/core/Process.cpp
   src/core/LocalSocket.cpp
   src/core/ScriptApi.cpp
@@ -341,6 +343,15 @@ if(STRATA_FFMPEG_DIR)
     endif()
     list(APPEND _ff_libs ${_ff_${l}})
   endforeach()
+  # swresample: the comp's audio track (decoded to float for the timeline and playback). FFmpeg builds
+  # from before it was added to tools/build_ffmpeg.sh have none: movies still work, without audio.
+  find_library(_ff_swresample NAMES swresample swresample.lib PATHS ${STRATA_FFMPEG_DIR}/lib NO_DEFAULT_PATH NO_CMAKE_FIND_ROOT_PATH)
+  if(_ff_swresample)
+    list(INSERT _ff_libs 2 ${_ff_swresample})  # after avcodec, before avutil
+    target_compile_definitions(strata_core PUBLIC STRATA_HAVE_SWRESAMPLE=1)
+  else()
+    message(STATUS "FFmpeg: no libswresample in ${STRATA_FFMPEG_DIR}: no audio (rebuild it with tools/build_ffmpeg.sh)")
+  endif()
   # zlib: OCIO's static one if present (never a shared one from there: see OCIO above), else the system's
   set(_strata_suffixes ${CMAKE_FIND_LIBRARY_SUFFIXES})
   if(NOT WIN32)
@@ -375,6 +386,43 @@ if(STRATA_FFMPEG_DIR)
   message(STATUS "FFmpeg: using ${STRATA_FFMPEG_DIR}")
 else()
   message(STATUS "FFmpeg: not configured (STRATA_FFMPEG_DIR): no movie files")
+endif()
+
+# ---------------------------------------------------------------- OpenImageIO (optional: more Read formats)
+# Off by default. Build it with tools/build_oiio.sh (it needs the OCIO build), then configure with
+# -DSTRATA_OIIO_DIR=<install dir>: a Read then opens through OIIO what Welder's own readers can't.
+set(STRATA_OIIO_DIR "" CACHE PATH "OpenImageIO install prefix (static, from tools/build_oiio.sh)")
+if(STRATA_OIIO_DIR)
+  if(NOT STRATA_OCIO_DIR)
+    message(FATAL_ERROR "STRATA_OIIO_DIR needs STRATA_OCIO_DIR (OpenImageIO links OpenColorIO)")
+  endif()
+  set(_oiio_libs)
+  set(_strata_suffixes ${CMAKE_FIND_LIBRARY_SUFFIXES})
+  if(NOT WIN32)
+    set(CMAKE_FIND_LIBRARY_SUFFIXES .a)
+  endif()
+  # then the OpenEXR / Imath it was built with (the same third_party sources, so the same code as
+  # strata_openexr; listed again here because CMake drops a repeated archive from the link line)
+  foreach(l OpenImageIO OpenImageIO_Util tiff png16 jpeg OpenEXRUtil OpenEXR IlmThread Iex OpenEXRCore Imath)
+    find_library(_oiio_${l} NAMES ${l} lib${l} PATHS ${STRATA_OIIO_DIR}/lib NO_DEFAULT_PATH NO_CMAKE_FIND_ROOT_PATH)
+    if(_oiio_${l})
+      list(APPEND _oiio_libs ${_oiio_${l}})
+    elseif(NOT l STREQUAL "png16" AND NOT l STREQUAL "jpeg")
+      message(FATAL_ERROR "OpenImageIO in ${STRATA_OIIO_DIR} has no lib${l}")
+    endif()
+  endforeach()
+  set(CMAKE_FIND_LIBRARY_SUFFIXES ${_strata_suffixes})
+  target_include_directories(strata_core SYSTEM PRIVATE ${STRATA_OIIO_DIR}/include)
+  # after OIIO: OpenColorIO (the same build Welder links) and zlib
+  target_link_libraries(strata_core PUBLIC ${_oiio_libs} ${_ocio_libs})
+  if(NOT WIN32)
+    target_link_libraries(strata_core PUBLIC ${CMAKE_DL_LIBS})
+  endif()
+  target_compile_definitions(strata_core PUBLIC STRATA_HAVE_OIIO=1)
+  target_compile_definitions(strata_core PRIVATE OIIO_STATIC_DEFINE=1)
+  message(STATUS "OpenImageIO: using ${STRATA_OIIO_DIR}")
+else()
+  message(STATUS "OpenImageIO: not configured (STRATA_OIIO_DIR): Welder's own readers only")
 endif()
 
 # ---------------------------------------------------------------- ncnn (optional: the RIFE node)
@@ -470,6 +518,10 @@ if(Python3_FOUND)
   add_test(NAME nk_importer
            COMMAND ${Python3_EXECUTABLE} -m unittest tests/test_nk2strata.py
            WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
+  # F3: `welder compare` and tools/nk_compare.py (.nk imports against reference renders)
+  add_test(NAME nk_compare
+           COMMAND ${CMAKE_COMMAND} -E env WELDER_BIN=$<TARGET_FILE:welder> ${Python3_EXECUTABLE} -m unittest tests/test_nk_compare.py
+           WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
   # The user manual (Help > User Manual) beside the built editor; the packages make their own.
   if(WIN32)
     set(WELDER_MANUAL_OS win)
@@ -533,6 +585,7 @@ if(STRATA_BUILD_UI)
     src/ui/McpService.cpp
     src/ui/ScriptEditor.cpp
     src/ui/Timeline.cpp
+    src/ui/AudioPlayer.cpp
     src/ui/PanelKit.cpp
     src/ui/FileBrowser.cpp
     src/ui/ProjectPanel.cpp
@@ -566,7 +619,14 @@ if(STRATA_BUILD_UI)
     target_link_libraries(welder_font_render_tests PRIVATE dwrite)
   endif()
   add_test(NAME font_render COMMAND welder_font_render_tests)
-  target_link_libraries(welder_ui PRIVATE strata_core strata_imgui)
+  # miniaudio: the editor's audio playback (third_party/miniaudio; its backends load at run time)
+  add_library(strata_miniaudio STATIC third_party/miniaudio/miniaudio.c)
+  target_include_directories(strata_miniaudio PUBLIC third_party/miniaudio)
+  if(NOT WIN32)
+    find_package(Threads REQUIRED)
+    target_link_libraries(strata_miniaudio PUBLIC ${CMAKE_DL_LIBS} Threads::Threads m)
+  endif()
+  target_link_libraries(welder_ui PRIVATE strata_core strata_imgui strata_miniaudio)
   if(WIN32)
     target_link_libraries(welder_ui PRIVATE dwrite)
   endif()

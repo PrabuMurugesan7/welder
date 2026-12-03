@@ -218,7 +218,7 @@ struct PreviewImage {
 };
 
 bool previewable(const std::string& path) {
-    return movie::isMoviePath(path) || isSupportedImagePath(path);
+    return movie::isMoviePath(path) || isReadableImagePath(path);
 }
 
 PreviewImage loadPreview(std::string key, std::string file, int movieIndex) {

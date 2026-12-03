@@ -11,6 +11,7 @@
 #include <limits>
 #include <set>
 
+#include "AudioPlayer.h"
 #include "Panels.h"
 #include "imgui_internal.h"
 #include "nodes/NodeUtils.h"
@@ -499,6 +500,27 @@ void drawTimeline(App& app, UiState& ui) {
             dl->AddLine(ImVec2(x, markTop + 2), ImVec2(x, tickBase), kAccent, 2);
             dl->AddLine(ImVec2(x, tickBase), ImVec2(x + d, tickBase), kAccent, 2);
             dl->AddLine(ImVec2(x, markTop + 2), ImVec2(x + d, markTop + 2), kAccent, 2);
+        }
+    }
+    // the comp's sound track (Project Settings > Audio): its waveform behind the ticks
+    if (auto track = audioPlayer().track(); track && !track->peaks.empty()) {
+        // the ruler's height above the frame numbers (the ruler is short: the band between the
+        // marker and the ticks alone is a pixel or two)
+        const float top = r0.y + 4, bottom = tickBase - 1, mid = (top + bottom) * 0.5f, half = std::max(1.0f, (bottom - top) * 0.5f);
+        const double fps = std::max(1.0, c.fps), pps = AudioPlayer::Track::kPeaksPerSecond;
+        const ImU32 col = c.project.audioMute ? IM_COL32(120, 120, 120, 90) : IM_COL32(120, 175, 135, 140);
+        const float xa = std::max(r0.x, xOf(first)), xb = std::min(r0.x + rw, xOf(last));
+        const auto& pk = track->peaks;
+        for (float x = std::floor(xa); x < xb; x += 1) {
+            const double f0 = first + (x - r0.x - margin) / std::max(1e-6f, ppf), f1 = f0 + 1.0 / std::max(1e-6f, ppf);
+            int64_t a = (int64_t)std::floor((f0 - c.project.audioStart) / fps * pps), b = (int64_t)std::ceil((f1 - c.project.audioStart) / fps * pps);
+            a = std::max<int64_t>(a, 0);
+            b = std::min<int64_t>(b, (int64_t)pk.size());
+            float p = 0;
+            for (int64_t k = a; k < b; ++k) p = std::max(p, pk[(size_t)k]);
+            if (p <= 0) continue;
+            const float h = std::max(0.5f, p * half);
+            dl->AddLine(ImVec2(x + 0.5f, mid - h), ImVec2(x + 0.5f, mid + h), col);
         }
     }
     // the cache line: frames in the RAM playback cache (green), on the disk cache (amber, under it)

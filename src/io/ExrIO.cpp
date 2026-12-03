@@ -1,5 +1,6 @@
 #include "../core/Parallel.h"
 #include "ExrIO.h"
+#include "RasterIO.h"
 
 #include <fstream>
 #include <filesystem>
@@ -83,10 +84,9 @@ json attributesOf(const Imf::Header& h) {
                 for (int c = 0; c < 4; ++c) m.push_back(x->value()[r][c]);
             out[n] = m;
         } else if (auto* x = dynamic_cast<const Imf::TimeCodeAttribute*>(&a)) {
-            char b[32];
-            const Imf::TimeCode& t = x->value();
-            std::snprintf(b, sizeof b, "%02d:%02d:%02d:%02d", t.hours(), t.minutes(), t.seconds(), t.frame());
-            out[n] = b;
+            const double fps = Imf::hasFramesPerSecond(h) ? double(Imf::framesPerSecond(h)) : 0;
+            const auto packing = std::lround(fps) == 50 ? Imf::TimeCode::TV50_PACKING : Imf::TimeCode::TV60_PACKING;
+            out[n] = raster::timecodeFromBcd(x->value().timeAndFlags(packing), fps);
         } else if (auto* x = dynamic_cast<const Imf::StringVectorAttribute*>(&a)) out[n] = x->value();
     }
     return out;
@@ -486,9 +486,9 @@ void writeExr(const std::string& path, const Image& src, const Format& fmt, cons
         Imf::Header h(disp, dw, (float)fmt.pixelAspect);
         h.compression() = cit->second;
         if (!o.timecode.empty()) {
-            int hh = 0, mm = 0, ss = 0, ff = 0;
-            if (std::sscanf(o.timecode.c_str(), "%d:%d:%d:%d", &hh, &mm, &ss, &ff) == 4)
-                Imf::addTimeCode(h, Imf::TimeCode(hh, mm, ss, ff));
+            const auto packed = raster::timecodeToBcd(o.timecode, o.fps);
+            const auto packing = std::lround(o.fps) == 50 ? Imf::TimeCode::TV50_PACKING : Imf::TimeCode::TV60_PACKING;
+            if (packed != 0xffffffffu) Imf::addTimeCode(h, Imf::TimeCode(packed, 0u, packing));
         }
         if (o.fps > 0) Imf::addFramesPerSecond(h, Imf::guessExactFps(o.fps));
         writeAttributes(h, o.attributes);

@@ -1614,6 +1614,13 @@ static bool drawViewerPanel(App& app, UiState& ui, ViewerState& v, Node* vn, boo
         ImGui::Text("%dx%d  bbox %d %d %d %d  %d ch  frame %g", res.format.width, res.format.height,
                             res.bbox.x1, res.bbox.y1, res.bbox.x2, res.bbox.y2, (int)res.image->channels.size(),
                             res.frame);
+        {  // the timecode of the viewed frame (from the Read's file, or AddTimeCode)
+            const json md = app.nodeInfo(res.node).metadata;
+            if (md.is_object() && md.contains("timecode") && md["timecode"].is_string()) {
+                ImGui::SameLine(0, 14);
+                ImGui::TextDisabled("TC %s", md["timecode"].get<std::string>().c_str());
+            }
+        }
         if (v.hovered || !v.sampleBox.empty()) {
             const bool picked = !v.sampleBox.empty();
             ImVec2 ip = picked ? ImVec2((float)v.sampleBox.x1, (float)v.sampleBox.y1) : toImage(io.MousePos);
