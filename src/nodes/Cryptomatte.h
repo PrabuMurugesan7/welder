@@ -35,6 +35,15 @@ std::vector<std::pair<std::string, float>> knownNames(const std::string& layer =
 struct Layer {
     std::vector<int> id, cov;  // channel indices, one per rank
 };
+// Combine coverage by exact ID across the pixels sampled for one output rank set.
+class CoverageRanks {
+    struct Rank { uint32_t bits; float id, coverage; };
+    std::vector<Rank> ranks;
+public:
+    void add(const float* pixel, const Layer& layer, float weight);
+    void write(float* pixel, const Layer& layer, float normalization);
+};
+
 Layer findLayer(const ChannelSet& cs, const std::string& layer);
 // Actual ranked layer names, including renderer-specific names such as ActorHitProxyMask.
 std::vector<std::string> declaredLayers(const nlohmann::json& metadata);

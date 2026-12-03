@@ -340,7 +340,8 @@ void App::infoLoop() {
 ImagePtr App::renderCached(Engine& e, Node* n, double f, const Box& show, bool* fromDisk) {
     if (fromDisk) *fromDisk = false;
     // proxy / preview passes and RAM hits don't need the disk
-    if (!disk_ || e.isCached(n, f, show)) return e.renderRegion(n, f, show);
+    if (!disk_ || e.isCached(n, f, show) || crypto::hasRankedChannels(e.channels(n, f)))
+        return e.renderRegion(n, f, show);  // the viewer's disk cache stores half floats
     const uint64_t key = DiskCache::key(e.hash(n, f), show);
     if (ImagePtr img = disk_->load(key)) {
         if (fromDisk) *fromDisk = true;

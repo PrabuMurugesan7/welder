@@ -19,9 +19,7 @@ beauty/AOV layers keep normal image filtering.
 
 At reduced resolution, coverage is combined by ID and the strongest ranks that
 fit in the available channels are retained. IDs are never averaged as numbers.
-Playback frames containing these layers retain full-float precision rather
-than converting ID bits to half floats. This increases their memory use within
-the existing cache budget; ordinary beauty frames retain the half-float path.
+Playback keeps full floats for frames with ranked channel pairs, including custom names whose header may be unavailable after a merge. These frames bypass the half-float viewer disk cache. Standard RGBA beauty frames use the normal half-float caches.
 
 ## Validation and limits
 

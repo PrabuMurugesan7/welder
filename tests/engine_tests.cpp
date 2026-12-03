@@ -8438,7 +8438,7 @@ Connections:  {
         Image beauty(Box(0, 0, 2, 2), {"beauty00.R", "beauty00.G", "beauty00.B", "beauty00.A"});
         for (int y = 0; y < 2; ++y) for (int x = 0; x < 2; ++x) {
             beauty.px(x, y)[0] = x == 0 && y == 0 ? 2.f : 6.f;
-            beauty.px(x, y)[1] = beauty.px(x, y)[3] = 1;
+            beauty.px(x, y)[1] = 1;  // only the first (R, G) rank has coverage
         }
         CHECK_NEAR(downsample(beauty, 0.5)->at(0, 0, 0), 5.f, 1e-6);
         const auto declared = crypto::declaredLayers(json{{"exr/cryptomatte/custom/name", "beauty"}});
@@ -8448,6 +8448,32 @@ Connections:  {
         CHECK(crypto::layerNames(beauty.channels).empty());
         CHECK_NEAR(downsample(beauty, 0.5)->at(0, 0, 0), 5.f, 1e-6);
         CHECK(crypto::hasRankedChannels(beauty.channels));
+        // Two plates use the same channels in the same engine. One declares IDs, the other stores colour.
+        const auto dir = std::filesystem::temp_directory_path() / "welder_crypto_scoped";
+        std::filesystem::create_directories(dir);
+        Format fmt;
+        fmt.width = fmt.height = 2;
+        ExrWriteOptions opts;
+        opts.type = ExrPixelType::Float;
+        const auto ordinary = (dir / "ordinary.exr").string(), custom = (dir / "custom.exr").string();
+        writeExr(ordinary, beauty, fmt, opts);
+        opts.attributes = {{"cryptomatte/custom/name", "beauty"}};
+        writeExr(custom, beauty, fmt, opts);
+        json graph = {{"format", {{"width", 2}, {"height", 2}}}, {"nodes", json::array()}};
+        for (const auto& name : {"Custom", "Ordinary", "Proxy"}) {
+            const std::string node = name;
+            json params = {{"file", node == "Custom" ? custom : ordinary}, {"raw", true}};
+            if (node == "Proxy") params["proxy"] = custom;
+            graph["nodes"].push_back({{"name", node}, {"type", "Read"}, {"params", params}});
+        }
+        auto comp = Comp::fromJson(graph, dir);
+        Engine engine;
+        engine.setScale(0.5);
+        for (const auto& name : {"Custom", "Ordinary", "Proxy"}) {
+            const auto im = engine.renderRegion(comp->find(name), 1, Box(0, 0, 1, 1));
+            CHECK_NEAR(im->at(0, 0, im->ch("beauty00.R")), std::string(name) == "Ordinary" ? 5.f : 6.f, 1e-6);
+            CHECK_NEAR(im->at(0, 0, im->ch("beauty00.G")), std::string(name) == "Ordinary" ? 1.f : 0.75f, 1e-6);
+        }
         CHECK(!crypto::hasRankedChannels(rgbaChannels()));
         Image src(Box(0, 0, 2, 2), channels);
         const float a = crypto::idOf("A"), b = crypto::idOf("B");

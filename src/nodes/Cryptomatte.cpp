@@ -195,6 +195,29 @@ Layer layerAt(const ChannelSet& cs, const std::string& prefix) {  // prefix: the
 }
 }  // namespace
 
+void CoverageRanks::add(const float* pixel, const Layer& layer, float weight) {
+    for (size_t k = 0; k < layer.id.size(); ++k) {
+        const float coverage = weight * pixel[layer.cov[k]];
+        if (!(coverage > 0) || !std::isfinite(coverage)) continue;
+        const float id = pixel[layer.id[k]];
+        const uint32_t bits = bitsOf(id);
+        auto found = std::find_if(ranks.begin(), ranks.end(), [bits](const Rank& r) { return r.bits == bits; });
+        if (found == ranks.end()) ranks.push_back({bits, id, coverage});
+        else found->coverage += coverage;
+    }
+}
+
+void CoverageRanks::write(float* pixel, const Layer& layer, float normalization) {
+    std::sort(ranks.begin(), ranks.end(), [](const Rank& a, const Rank& b) {
+        return a.coverage != b.coverage ? a.coverage > b.coverage : a.bits < b.bits;
+    });
+    for (size_t k = 0; k < layer.id.size(); ++k) {
+        pixel[layer.id[k]] = k < ranks.size() ? ranks[k].id : 0;
+        pixel[layer.cov[k]] = k < ranks.size() ? ranks[k].coverage * normalization : 0;
+    }
+    ranks.clear();
+}
+
 Layer findLayer(const ChannelSet& cs, const std::string& layer) {
     // Exact name first (Blender, Welder's own renders: cryptoobject00.R), then the
     // spellings other renderers write: Arnold crypto_object00.R, V-Ray / Redshift

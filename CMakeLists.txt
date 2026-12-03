@@ -516,11 +516,11 @@ if(Python3_FOUND)
            COMMAND ${Python3_EXECUTABLE} -m unittest tests/test_ml_corridorkey.py
            WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
   add_test(NAME nk_importer
-           COMMAND ${Python3_EXECUTABLE} -m unittest tests/test_nk2strata.py
+           COMMAND ${Python3_EXECUTABLE} -m unittest discover -s tests -p test_nk2strata.py
            WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
   # F3: `welder compare` and tools/nk_compare.py (.nk imports against reference renders)
   add_test(NAME nk_compare
-           COMMAND ${CMAKE_COMMAND} -E env WELDER_BIN=$<TARGET_FILE:welder> ${Python3_EXECUTABLE} -m unittest tests/test_nk_compare.py
+           COMMAND ${CMAKE_COMMAND} -E env WELDER_BIN=$<TARGET_FILE:welder> ${Python3_EXECUTABLE} -m unittest discover -s tests -p test_nk_compare.py
            WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
   # The user manual (Help > User Manual) beside the built editor; the packages make their own.
   if(WIN32)
