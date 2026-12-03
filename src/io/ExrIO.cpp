@@ -92,6 +92,20 @@ json attributesOf(const Imf::Header& h) {
     return out;
 }
 
+// Custom Cryptomatte layer names may be declared on any part.
+json fileAttributes(Imf::MultiPartInputFile& in) {
+    json result = attributesOf(in.header(0));
+    for (int p = 1; p < in.parts(); ++p) {
+        const auto& header = in.header(p);
+        for (auto it = header.begin(); it != header.end(); ++it) {
+            const std::string key = it.name();
+            if (key.rfind("cryptomatte/", 0) == 0 && key.compare(key.size() - 5, 5, "/name") == 0)
+                if (auto* attr = dynamic_cast<const Imf::StringAttribute*>(&it.attribute())) result[key] = attr->value();
+        }
+    }
+    return result;
+}
+
 void writeAttributes(Imf::Header& h, const json& attrs) {
     if (!attrs.is_object()) return;
     for (auto& [n, v] : attrs.items()) {
@@ -437,7 +451,7 @@ ExrFile readExr(const std::string& path) {
             }
         }
         out.image = img;
-        out.attributes = attributesOf(in.header(0));
+        out.attributes = fileAttributes(in);
         for (int p = 0; p < nparts; ++p)
             for (auto it = in.header(p).begin(); it != in.header(p).end(); ++it)
                 if (auto* sa = dynamic_cast<const Imf::StringAttribute*>(&it.attribute())) out.metadata[it.name()] = sa->value();
@@ -458,7 +472,7 @@ ExrHeader readExrHeader(const std::string& path) {
         h.format = L.out.format;
         h.bounds = L.bounds;
         h.channels = L.finalCs;
-        h.attributes = attributesOf(in.header(0));
+        h.attributes = fileAttributes(in);
         return h;
     } catch (const RenderError&) {
         throw;

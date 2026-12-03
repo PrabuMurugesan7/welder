@@ -4,6 +4,7 @@
 #include <cstdio>
 #include <cstring>
 #include <mutex>
+#include <set>
 
 #include "../core/Engine.h"
 #include "nlohmann/json.hpp"
@@ -225,6 +226,79 @@ bool topId(const float* px, const Layer& L, float& id) {
             any = true;
         }
     return any;
+}
+
+std::vector<std::string> declaredLayers(const nlohmann::json& metadata) {
+    std::vector<std::string> layers;
+    for (const auto& [key, value] : metadata.items()) {
+        if ((key.rfind("exr/cryptomatte/", 0) == 0 || key.rfind("cryptomatte/", 0) == 0) &&
+            key.compare(key.size() - 5, 5, "/name") == 0 && value.is_string())
+            layers.push_back(value.get<std::string>());
+    }
+    return layers;
+}
+
+bool hasRankedChannels(const ChannelSet& cs) {
+    for (const auto& name : cs) {
+        const auto dot = name.rfind('.');
+        if (dot > 2 && dot != std::string::npos && name.compare(dot - 2, 2, "00") == 0 &&
+            !layerAt(cs, name.substr(0, dot - 2)).id.empty()) return true;
+    }
+    return false;
+}
+
+std::vector<std::string> layerNames(const ChannelSet& cs, const std::vector<std::string>& declared) {
+    std::vector<std::string> names;
+    for (const auto& channel : cs) {
+        const auto dot = channel.rfind('.');
+        if (dot == std::string::npos || dot < 3 || channel.compare(dot - 2, 2, "00") != 0) continue;
+        const std::string prefix = channel.substr(0, dot - 2);
+        const std::string normalized = normName(prefix);
+        const auto tail = normalized.substr(normalized.rfind('.') + 1);
+        const bool isCrypto = tail.rfind("crypto", 0) == 0 || tail == "actorhitproxymask" ||
+                              std::find(declared.begin(), declared.end(), prefix) != declared.end();
+        if (!isCrypto) continue;  // numbered beauty/AOV layers must still filter as image data
+        if (std::find(names.begin(), names.end(), prefix) == names.end() && !layerAt(cs, prefix).id.empty())
+            names.push_back(prefix);
+    }
+    std::sort(names.begin(), names.end());
+    return names;
+}
+
+ImagePtr previewImage(const Image& src, const std::string& layer, const std::string& matteList) {
+    const Layer ranks = findLayer(src.channels, layer);
+    if (ranks.id.empty()) return nullptr;
+    std::vector<uint32_t> selected;
+    for (const auto& entry : splitList(matteList)) {
+        float id;
+        if (entryId(entry, id)) selected.push_back(bitsOf(id));
+    }
+    std::sort(selected.begin(), selected.end());
+    auto out = std::make_shared<Image>(src.bounds, rgbaChannels());
+    const int rgb[] = {src.ch("R"), src.ch("G"), src.ch("B")};
+    for (int y = src.bounds.y1; y < src.bounds.y2; ++y)
+        for (int x = src.bounds.x1; x < src.bounds.x2; ++x) {
+            const float* p = src.px(x, y);
+            float* q = out->px(x, y);
+            const float grey = 0.5f * (0.2126f * (rgb[0] < 0 ? 0 : p[rgb[0]]) +
+                                      0.7152f * (rgb[1] < 0 ? 0 : p[rgb[1]]) +
+                                      0.0722f * (rgb[2] < 0 ? 0 : p[rgb[2]]));
+            q[0] = q[1] = q[2] = grey;
+            q[3] = 1;
+            float matte = 0;
+            for (size_t r = 0; r < ranks.id.size(); ++r) {
+                const float coverage = p[ranks.cov[r]];
+                if (!(coverage > 0)) continue;
+                const uint32_t bits = bitsOf(p[ranks.id[r]]);
+                const bool hit = std::binary_search(selected.begin(), selected.end(), bits);
+                const float weight = coverage * (hit ? 0.8f : 0.28f);
+                for (int c = 0; c < 3; ++c) q[c] += weight * ((bits >> (8 * c)) & 255) / 255.0f;
+                if (hit) matte += coverage;
+            }
+            q[0] += 0.3f * std::clamp(matte, 0.0f, 1.0f);
+            q[1] += 0.3f * std::clamp(matte, 0.0f, 1.0f);
+        }
+    return out;
 }
 
 // ------------------------------------------------------------------ the keyer

@@ -346,7 +346,7 @@ public:
                 return r;
             }
             auto r = std::make_shared<ExrFile>(*full);
-            r->image = downsample(*full->image, scale);
+            r->image = downsample(*full->image, scale, crypto::declaredLayers(full->attributes));
             r->format = scaledFormat(full->format, scale);
             return r;
         });
