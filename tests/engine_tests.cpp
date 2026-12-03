@@ -508,7 +508,14 @@ int main(int argc, char** argv) {
     test("Timecode: BCD helpers, DPX header round trip, Read -> Write keeps it (R1)", [] {
         CHECK(raster::timecodeToBcd("01:02:03:04") == 0x01020304u);
         CHECK(raster::timecodeFromBcd(0x01020304u) == "01:02:03:04");
-        CHECK(raster::timecodeFromBcd(0x105980E9u) == "10:59:00:29");  // drop-frame / colour-frame / field flag bits ignored
+        CHECK(raster::timecodeFromBcd(0x105980E9u) == "10:59:00;29");  // drop-frame flag is preserved
+        CHECK(raster::timecodeToBcd("01:02:03;04") == 0x01020344u);
+        CHECK(raster::timecodeFromBcd(raster::timecodeToBcd("00:00:59;59", 59.94), 59.94) == "00:00:59;59");
+        CHECK(movie::addFrames("00:00:59;29", 1, 29.97) == "00:01:00;02");
+        CHECK(movie::addFrames("00:01:00;02", -1, 29.97) == "00:00:59;29");
+        CHECK(movie::addFrames("00:09:59;29", 1, 29.97) == "00:10:00;00");
+        CHECK(movie::addFrames("00:00:59;59", 1, 59.94) == "00:01:00;04");
+        CHECK(movie::addFrames("23:59:59;59", 1, 59.94) == "00:00:00;00");
         CHECK(raster::timecodeToBcd("nope") == 0xffffffffu);
         CHECK(raster::timecodeFromBcd(0xffffffffu).empty());
         CHECK(movie::addFrames("00:59:59:23", 1, 24) == "01:00:00:00");

@@ -130,6 +130,29 @@ class NkCompare(unittest.TestCase):
         # only one shot, by name
         self.assertEqual(nk_compare.main([os.path.join(self.tmp, "shots"), "--welder", WELDER, "--out", out, "--shot", "match"]), 0)
 
+    def test_relative_plates_in_two_sequences(self):
+        shots = os.path.join(self.tmp, "shots")
+        out = os.path.join(self.tmp, "results")
+        for seq, gain in (("seqA", 1), ("seqB", 2)):
+            shot = os.path.join(shots, seq, "sh010")
+            ref = os.path.join(shot, "ref")
+            os.makedirs(ref)
+            render_reference(NK % gain, ref, self.tmp)
+            project = "" if seq == "seqA" else " project_directory ref\n"
+            plate = "ref/comp.####.exr" if seq == "seqA" else "comp.####.exr"
+            script = "Root {\n inputs 0\n first_frame 1\n last_frame 3\n" + project + "}\n"
+            script += "Read {\n inputs 0\n file " + plate + "\n name Plate\n}\n"
+            script += "Write {\n file out/comp.####.exr\n datatype \"32 bit float\"\n name Write1\n}\n"
+            with open(os.path.join(shot, "comp.nk"), "w") as f:
+                f.write(script)
+        self.assertEqual(nk_compare.main([shots, "--welder", WELDER, "--out", out, "--shot", "sh010", "-j", "2"]), 0)
+        with open(os.path.join(out, "report.json")) as f:
+            results = json.load(f)["shots"]
+        self.assertEqual({r["shot"] for r in results}, {"seqA/sh010", "seqB/sh010"})
+        self.assertEqual(len({r["log"] for r in results}), 2)
+        self.assertTrue(all(r["pass"] for r in results))
+        self.assertEqual([s[0] for s in nk_compare.find_shots(shots, {"seqA/sh010"})], ["seqA/sh010"])
+
     def test_no_shots(self):
         os.makedirs(os.path.join(self.tmp, "empty"))
         self.assertEqual(nk_compare.main([os.path.join(self.tmp, "empty"), "--welder", WELDER]), 2)

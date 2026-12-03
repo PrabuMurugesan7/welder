@@ -52,13 +52,14 @@ def find_welder(given):
 
 def find_shots(root, only):
     """[(name, folder, nk)] for each folder under root holding one .nk (root itself included)."""
+    root = os.path.abspath(root)
     shots = []
     for folder, dirs, files in os.walk(root):
         dirs[:] = sorted(d for d in dirs if d not in ("ref", "out", "results") and not d.startswith("."))
         nks = sorted(f for f in files if f.lower().endswith(".nk"))
         if len(nks) == 1:
-            name = os.path.basename(os.path.normpath(folder))
-            if not only or name in only:
+            name = os.path.relpath(folder, root).replace(os.sep, "/")
+            if not only or name in only or os.path.basename(folder) in only:
                 shots.append((name, folder, os.path.join(folder, nks[0])))
     return shots
 
@@ -133,7 +134,11 @@ def compare_shot(name, folder, nk, a, welder):
         for n in comp["nodes"]:  # only this Write renders
             if n.get("type") == "Write" and n is not write:
                 n.setdefault("params", {})["disable"] = True
-        weld = os.path.join(out, name + ".weld")
+        project = comp.setdefault("project", {})
+        base_dir = project.get("project_directory", "")
+        if not (os.path.isabs(base_dir) or re.match(r"^[A-Za-z]:[/\\]", base_dir)):
+            project["project_directory"] = os.path.abspath(os.path.join(folder, base_dir))
+        weld = os.path.join(out, os.path.basename(folder) + ".weld")
         with open(weld, "w", encoding="utf-8") as f:
             json.dump(comp, f, indent=2)
         frames = frames_of(comp, write, settings)
