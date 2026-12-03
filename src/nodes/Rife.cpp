@@ -265,6 +265,9 @@ static ncnn::Layer* warpCreator(void*) { return new WarpLayer; }
 
 // ---------------------------------------------------------------- GPU
 
+#if NCNN_VULKAN
+static void releaseGpu();
+#endif
 static std::mutex g_gpuM;
 static int gpuDevice() {  // -1 = none
     static int dev = -2;
@@ -274,7 +277,10 @@ static int gpuDevice() {  // -1 = none
         const char* off = std::getenv("STRATA_NO_GPU");
         if (!(off && *off && *off != '0')) {
 #if NCNN_VULKAN
-            if (ncnn::create_gpu_instance() == 0 && ncnn::get_gpu_count() > 0) dev = ncnn::get_default_gpu_index();
+            if (ncnn::create_gpu_instance() == 0) {
+                std::atexit(releaseGpu);
+                if (ncnn::get_gpu_count() > 0) dev = ncnn::get_default_gpu_index();
+            }
 #endif
         }
     }
@@ -376,6 +382,15 @@ static FILE* openFile(const fs::path& p) {
     return std::fopen(p.c_str(), "rb");
 #endif
 }
+
+#if NCNN_VULKAN
+// Release model pipelines before ncnn and the Vulkan driver start DLL teardown.
+static void releaseGpu() {
+    std::lock_guard<std::mutex> lock(g_modelM);
+    modelCache().clear();
+    ncnn::destroy_gpu_instance();
+}
+#endif
 
 static std::shared_ptr<Model> loadModel(const std::string& name, bool wantGpu, bool fp32 = false) {
     int dev = wantGpu ? gpuDevice() : -1;
