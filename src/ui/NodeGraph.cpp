@@ -21,6 +21,7 @@
 #include <sstream>
 #include "core/NetPath.h"
 #include "nodes/NodeUtils.h"
+#include "nodes/GeoExchange.h"
 #include "nodes/Keyer.h"
 #include "nodes/PrecompNode.h"
 #include "io/MovieIO.h"
@@ -718,7 +719,7 @@ static void graphImportFiles(App& app, UiState& ui, const std::vector<std::strin
             return;  // a folder's other files: ignored
         } else if (e == ".nk" || e == ".nkind" || e == ".nknc") nkFiles.push_back(p);
         else if (brand::isCompFile(p)) comps.push_back(p);
-        else if (e == ".obj") make.push_back({"ReadGeo", {{"file", p}}});
+        else if (e == ".obj" || geoexchange::viaBlender(p)) make.push_back({"ReadGeo", {{"file", p}}});
         else if (e == ".ply") make.push_back({"ReadSplat", {{"file", p}}});
         else if (luts.count(e)) make.push_back({"OCIOFileTransform", {{"file", p}}});
         else if (e == ".gizmo" || e == ".sgizmo") {

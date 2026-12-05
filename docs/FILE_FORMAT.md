@@ -337,16 +337,19 @@ group and its contents, as in a comp.
 | Node | Params |
 |---|---|
 | Axis | inputs: axis (parent). Just the transform. |
+| Light | inputs: axis (parent). `light_type` (`point`, `spot`, `directional`, `area`), `color` (rgba), `intensity` (1), `exposure` (stops), `cone_angle` (spot: full angle, degrees, 30), `penumbra` (spot: 0..1 of the cone, 0.15), `size` [x, y] (area), `shape` (area: `rectangle`, `disk`), `radius` (point / spot: the bulb, 0.05), `angle` (directional: degrees, 0.5), `cast_shadows` (true), plus the transform params. Points down -Z like a camera. Intensity 1 lights a white diffuse surface facing it to 1 (at 1 unit away for point, spot and area lights: they fall off with the distance squared). Used by BlenderRender and WriteGeo; ScanlineRender doesn't light yet. |
 | Card | inputs: img (texture), axis. `rows`, `columns` (4), `image_aspect` (true: height = width x the texture's aspect; 1 unit wide) |
 | Cube | inputs: img, axis. `cube` [x, y, z, r, t, n] (-0.5 ... 0.5) |
 | Sphere | inputs: img, axis. `radius` (1), `rows` (15), `columns` (30) |
 | Cylinder | inputs: img, axis. `radius` (1), `height` (2), `rows`, `columns`, `close_top`, `close_bottom` |
-| ReadGeo | inputs: img, axis. `file` (OBJ: positions, UVs, normals) |
+| ReadGeo | inputs: img, axis. `file`: OBJ (positions, UVs, normals), or through Blender Alembic (`.abc`), USD (`.usd`, `.usda`, `.usdc`, `.usdz`), FBX and glTF (`.glb`, `.gltf`): every mesh in the file joined into one, in the file's world space, animated as in the file (held before its first frame and after its last). Read once into the cache folder's `geo-import`, again when the file changes. Its Cameras and lights button adds Camera and Light nodes keyed per frame. |
 | TransformGeo | inputs: geo, axis. Moves the geometry coming in. |
-| Scene | any number of inputs: gathers geometry |
+| Scene | any number of inputs: gathers geometry, and the cameras, lights and axes plugged into it (BlenderRender, WriteGeo) |
 | Project3D | inputs: img, cam. A material: plug it into a geometry's img input to project img through cam onto it. `crop` (true) |
 | ScanlineRender | inputs: bg, obj/scn, cam. `antialiasing` (`none`, `low`, `medium`, `high`), `filter` (`impulse`, `bilinear`, `trilinear`), `z_channel` (true: depth.Z = 1 / distance), `motion_vectors` (forward.u/v, backward.u/v: pixels to where each surface is a frame later / earlier), `motionblur` (samples across the shutter, 0 = off), `shutter` (frames, 0.5), `shutter_offset` (`centred`, `start`, `end`) |
 | BlenderRender | inputs: cam, scn. Renders with Blender 4.2+ (below). `blender` (the executable; empty = `WELDER_BLENDER`, then the newest install found), `file` (a .blend; optional), `engine` (`cycles`, `eevee`, `workbench`, `file`), `device` (`auto`, `gpu`, `cpu`), `samples` (64), `denoise`, `transparent`, `camera` (`input`, `file`: the .blend's camera), `geometry` (`visible`, `shadow catcher`, `holdout`), `shader` (`principled`, `emission`), `pass_depth` (true), `pass_normal`, `pass_vector`, `pass_position`, `pass_mist`, `pass_diffuse`, `pass_glossy`, `pass_transmission`, `pass_emission`, `pass_environment`, `pass_ao`, `pass_shadow`, `pass_cryptomatte`, `frame_offset` (Blender frame = Welder frame + offset), `frames_ahead` (8: frames per Blender launch), `python` (run in Blender after the scene is set up; `bpy`, `scene`, `job`) |
+
+| WriteGeo | inputs: scn, cam. Exports the scene through Blender (4.1+) when rendered, like a Write: `file` (`.abc`, `.usd`, `.usda`, `.usdc`, `.usdz`, `.fbx`, `.blend`), `blender`, `geometry`, `cameras`, `lights`, `axes` (as empties), `textures` (each object's texture as an EXR in `<file>_textures/`, in its material; not Alembic), `frame_offset`. Everything is keyed on every frame rendered; a mesh that changes shape becomes one object per shape, each shown on its frames. Alembic holds no lights. |
 
 | ReadSplat | inputs: axis. `file` (Gaussian splat `.ply`, INRIA layout; point-cloud `.ply` files load as small splats), plus the transform params |
 | SplatRender | inputs: bg, splat (ReadSplat / GaussianSplat, or a Scene of them), cam. `colorspace` (`sRGB`: splat colours are display values, converted to linear; `linear`), `antialiased` (true), `z_channel` (true: depth.Z = 1 / expected depth) |
@@ -366,6 +369,12 @@ channels: Combined -> `R G B A`; Depth -> `depth.Z` (1 / distance); Normal ->
 (multiply the plate by it); others by their lower-case Blender names
 (`diffdir.R`, `glossind.G`, `emit.B`, `ao.R`, `cryptoobject00.R` ...). Colour
 passes are converted from Blender's linear Rec.709 to the working space.
+
+The lights in the scn input go too (Light nodes in the Scene, keyed on every frame), and so do the
+other cameras in it (a .blend saved from the render's Python has them all). Blender's units for a
+Welder light of intensity 1: a point or spot light of 4 pi^2 W, an area light of pi^2 W, a sun of
+strength pi (each lights a white diffuse surface facing it, 1 unit away, to 1, as in Welder). Meshes
+go with their normals, so smooth surfaces render smooth.
 
 CameraTracker data:
 

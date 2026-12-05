@@ -156,3 +156,5 @@ DeepReformat
 DeepSample
 DeepToPoints
 VanishingCamera
+Light
+WriteGeo

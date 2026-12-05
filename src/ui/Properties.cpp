@@ -20,6 +20,7 @@
 #include "nodes/BlenderNode.h"
 #include "nodes/Cryptomatte.h"
 #include "nodes/Geo.h"
+#include "nodes/GeoExchange.h"
 #include "nodes/Scene3D.h"
 #include "nodes/SceneImport.h"
 #include "nodes/MLNodes.h"
@@ -2567,18 +2568,19 @@ void knobBody(Ctx& c, const KnobDef& k) {
         } else if (pick) {
             std::string name = c.node->name, key = k.name;
             App* app = &c.app;
-            bool saving = c.node->type == "Write" && k.name!="audio_file";
+            bool saving = (c.node->type == "Write" && k.name!="audio_file") || (c.node->type == "WriteGeo" && k.name == "file");
             std::string cur = c.node->comp ? c.node->comp->resolvePath(p.str(k.name)) : p.str(k.name);
             std::string dir = cur.empty() ? "" : std::filesystem::path(cur).parent_path().string();
             openFileDialog(c.ui,k.name=="audio_file"?"Audio File":saving?"Write to":"Read file",saving,
-                           c.node->type == "BlenderRender" ? (key == "file" ? std::vector<std::string>{".blend"}
+                           c.node->type == "WriteGeo" && key == "file" ? std::vector<std::string>{".abc", ".usd", ".usda", ".usdc", ".usdz", ".blend", ".fbx"}
+                           : c.node->type == "BlenderRender" || c.node->type == "WriteGeo" ? (key == "file" ? std::vector<std::string>{".blend"}
 #ifdef _WIN32
                                                                              : std::vector<std::string>{".exe"})
 #else
                                                                              : std::vector<std::string>{})
 #endif
                            : k.name=="audio_file" ? std::vector<std::string>{".wav",".aif",".aiff",".mp3",".aac",".m4a",".flac",".mov",".mp4"}
-                           : c.node->type == "ReadGeo"     ? std::vector<std::string>{".obj"}
+                           : c.node->type == "ReadGeo"     ? std::vector<std::string>{".obj", ".abc", ".usd", ".usda", ".usdc", ".usdz", ".fbx", ".glb", ".gltf"}
                            : c.node->type == "ReadSplat" ? std::vector<std::string>{".ply"}
                            : c.node->type == "OCIOFileTransform"
                                ? std::vector<std::string>{".cube", ".3dl", ".csp", ".spi1d", ".spi3d", ".spimtx", ".cc",
@@ -3736,7 +3738,14 @@ void infoKnob(Ctx& c, const KnobDef& k) {
         }
         return;
     }
-    if (k.info == "pointmesh") {  // PointsToMesh: what it built, or why not
+    if (k.info == "writegeo") {  // WriteGeo: the last export
+        const std::string st = geoexchange::status(c.node);
+        if (st.rfind("error: ", 0) == 0) ImGui::TextColored(ImVec4(1, .5f, .45f, 1), "%s", st.substr(7).c_str());
+        else if (!st.empty()) ImGui::TextColored(ImVec4(0.55f, 0.85f, 0.5f, 1), "%s", st.c_str());
+        else ImGui::TextDisabled("Export renders the frames and writes the file through Blender.");
+        return;
+    }
+    if (k.info == "pointmesh" || k.info == "readgeo") {  // PointsToMesh / ReadGeo: what it built, or why not
         std::string st = geo::meshStatus(c.node, c.app.frame);
         if (st.rfind("error: ", 0) == 0) ImGui::TextColored(ImVec4(1, .5f, .45f, 1), "%s", st.substr(7).c_str());
         else if (!st.empty()) ImGui::TextColored(ImVec4(0.55f, 0.85f, 0.5f, 1), "%s", st.c_str());
@@ -3964,6 +3973,76 @@ void buttonAction(Ctx& c, const std::string& action) {
     if (action == "tracker_ref_here") {  // Tracker: the frame being viewed is the reference frame
         const double fr = std::round(c.app.frame);
         change(c, "reference_frame", [fr](json& j) { j = fr; });
+        return;
+    }
+    if (action == "readgeo_reload") {  // ReadGeo: read the file again (through Blender too)
+        const std::string p = c.node->params.str("file", "");
+        if (!p.empty() && c.node->comp) geoexchange::forget(c.node->comp->resolvePath(p));
+        const std::string nm = c.node->name;
+        c.app.edit([nm](Comp& comp) {
+            if (Node* n = comp.find(nm)) {
+                n->params.data["reload"] = n->params.data.value("reload", 0) + 1;  // a new mesh key
+                n->paramsChanged();
+            }
+        });
+        c.app.clearCaches();
+        return;
+    }
+    if (action == "readgeo_import") {  // ReadGeo: Camera and Light nodes for the file's cameras and lights
+        const std::string p = c.node->params.str("file", "");
+        const std::string path = p.empty() || !c.node->comp ? p : c.node->comp->resolvePath(p);
+        if (path.empty() || !geoexchange::viaBlender(path)) {
+            c.app.message(c.node->name + ": cameras and lights come from Alembic, USD, FBX and glTF files");
+            return;
+        }
+        std::string err;
+        auto im = geoexchange::import(path, &err);
+        if (!im) {
+            c.app.message(c.node->name + ": " + err);
+            return;
+        }
+        if (im->cameras.empty() && im->lights.empty()) {
+            c.app.message(c.node->name + ": the file has no cameras or lights");
+            return;
+        }
+        struct Made {
+            std::string type, name;
+            json params;
+        };
+        std::vector<Made> made;
+        for (auto& cam : im->cameras) made.push_back({"Camera", cam.value("name", std::string("Camera")), geoexchange::cameraNodeParams(cam)});
+        for (auto& l : im->lights) made.push_back({"Light", l.value("name", std::string("Light")), geoexchange::lightNodeParams(l)});
+        const double x0 = c.node->ui.value("x", 0.0), y0 = c.node->ui.value("y", 0.0);
+        const std::string src = c.node->name;
+        App* app = &c.app;
+        app->checkpoint();
+        app->edit([app, made, x0, y0, src](Comp& comp) {
+            app->selection.clear();
+            // a row below the ReadGeo, lowered until no node is in the way of any of it
+            auto clear = [&](double y) {
+                for (auto& o : comp.nodes) {
+                    const double ox = o->ui.value("x", 0.0), oy = o->ui.value("y", 0.0);
+                    if (std::fabs(oy - y) >= 70) continue;
+                    for (size_t k = 0; k < made.size(); ++k)
+                        if (std::fabs(ox - (x0 + 130.0 * k)) < 150) return false;
+                }
+                return true;
+            };
+            double y = y0 + 80;
+            for (int tries = 0; tries < 200 && !clear(y); ++tries) y += 35;
+            int i = 0;
+            for (auto& m : made) {
+                std::string base;  // the file's name, as a node name
+                for (char ch : m.name) base += std::isalnum((unsigned char)ch) ? ch : '_';
+                if (base.empty() || std::isdigit((unsigned char)base[0])) base = m.type + base;
+                json uij = {{"x", x0 + 130.0 * i}, {"y", y}};
+                Node* n = comp.addNode(m.type, base, m.params, uij);
+                app->selection.insert(n->name);
+                ++i;
+            }
+            app->message(src + ": added " + std::to_string(made.size()) + " node" + (made.size() == 1 ? "" : "s") +
+                         " for the file's cameras and lights (keyed per frame)");
+        });
         return;
     }
     if (action == "scene3d_import") {  // Scene3D: a camera and points from an FBX / Alembic file

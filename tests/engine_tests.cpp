@@ -26,6 +26,8 @@
 #include "core/Update.h"
 #include "core/Deep.h"
 #include "nodes/DeepNodes.h"
+#include "nodes/Geo.h"
+#include "nodes/GeoExchange.h"
 #include "io/ExrIO.h"
 #include "io/ImageIO.h"
 #include "io/PsdIO.h"
@@ -659,6 +661,129 @@ int main(int argc, char** argv) {
         auto back = movie::readAudio(d + "/out.mov", 48000, 2);  // the movie's sound is the tone
         CHECK_NEAR(back->seconds(), 1.0, 0.05);
     });
+    test("Lights and 3D exchange: Light, scenes, Blender units, meshes, Camera / Light nodes from files (R11)", [] {
+        const auto dir = std::filesystem::temp_directory_path() / "welder_geo_exchange_test";
+        std::filesystem::remove_all(dir);
+        std::filesystem::create_directories(dir);
+        const std::string d = dir.generic_string();
+        auto near = [](double a, double b, double eps = 1e-6) { return std::fabs(a - b) <= eps * std::max(1.0, std::fabs(b)); };
+        const double pi2 = M_PI * M_PI;
+        json j = json::parse(R"({
+            "format": {"width": 64, "height": 32}, "frame_range": [1, 10],
+            "nodes": [
+                {"name": "Card1", "type": "Card"},
+                {"name": "Key", "type": "Light", "params": {"light_type": "spot", "color": [1, 0.5, 0.25, 1], "intensity": 2,
+                                                            "exposure": 1, "cone_angle": 40, "translate": [0, 2, 3]}},
+                {"name": "Sun", "type": "Light", "params": {"light_type": "directional", "angle": 2}},
+                {"name": "Off", "type": "Light", "params": {"disable": true}},
+                {"name": "Cam", "type": "Camera", "params": {"translate": [0, 0, 5], "focal": 35}},
+                {"name": "Ax", "type": "Axis", "params": {"translate": [1, 0, 0]}},
+                {"name": "Sc", "type": "Scene", "inputs": ["Card1", "Key", "Sun", "Off", "Cam", "Ax"]},
+                {"name": "Move", "type": "TransformGeo", "inputs": ["Sc"], "params": {"translate": [0, 1, 0]}}
+            ]})");
+        auto c = Comp::fromJson(j, dir);
+        Engine e;
+        // the Light node's knobs
+        auto key = geo::lightOf(c->find("Key"), 1);
+        CHECK(key && key->type == geo::Light::Spot);
+        CHECK(key && near(key->color.x, 4) && near(key->color.y, 2) && near(key->color.z, 1));  // colour x 2 x 2^1
+        CHECK(key && near(key->cone, 40));
+        auto sun = geo::lightOf(c->find("Sun"), 1);
+        CHECK(sun && sun->type == geo::Light::Directional && near(sun->radius, 2));
+        CHECK(!geo::lightOf(c->find("Off"), 1));
+        CHECK(!geo::lightOf(c->find("Card1"), 1));
+        CHECK(geo::is3D(c->find("Key")) && geo::isTransformable(c->find("Key")));
+        // what a scene holds: the TransformGeo moves its lights, cameras and axes with the geometry
+        auto sd = geo::sceneOf(c->find("Move"), 1, &e);
+        CHECK(sd.objects.size() == 1);
+        CHECK(sd.lights.size() == 2);
+        CHECK(sd.cameras.size() == 1);
+        CHECK(sd.axes.size() == 1);
+        CHECK(!sd.lights.empty() && sd.lights[0].node == c->find("Key") && near(sd.lights[0].xform.translation().y, 3));
+        CHECK(!sd.cameras.empty() && near(sd.cameras[0].cam.C.y, 1) && near(sd.cameras[0].cam.C.z, 5));
+        CHECK(!sd.axes.empty() && near(sd.axes[0].xform.translation().x, 1) && near(sd.axes[0].xform.translation().y, 1));
+        CHECK(geo::viewerScene(*c, c->find("Move"), 1, &e).lights.size() == 2);
+        // Blender's units: intensity 1 is 4 pi^2 W (point, spot), pi^2 W (area), strength pi (sun)
+        CHECK(near(geoexchange::blenderUnits(geo::Light::Point), 4 * pi2));
+        CHECK(near(geoexchange::blenderUnits(geo::Light::Area), pi2));
+        CHECK(near(geoexchange::blenderUnits(geo::Light::Directional), M_PI));
+        if (!sd.lights.empty()) {
+            json k = geoexchange::lightKey(sd.lights[0]);
+            CHECK(near(k["energy"].get<double>(), 4 * 4 * pi2));
+            CHECK(near(k["color"][0].get<double>(), 1) && near(k["color"][1].get<double>(), 0.5));
+            CHECK(k["matrix"].size() == 4);
+            json p = geoexchange::lightProps(sd.lights[0].light);
+            CHECK(p["type"] == "spot" && near(p["cone"].get<double>(), 40));
+        }
+        // and back, from a file's light: a Light node with the same light
+        json imp = {{"name", "fill"}, {"type", "spot"}, {"cone", 40.0}, {"penumbra", 0.2}, {"radius", 0.1}, {"shadows", false},
+                    {"frames", json::array({{{"frame", 1}, {"t", {0, 2, 3}}, {"R", {1, 0, 0, 0, 1, 0, 0, 0, 1}}, {"color", {1, 0.5, 0.25}},
+                                             {"energy", 4 * 4 * pi2}},
+                                            {{"frame", 2}, {"t", {0, 2, 4}}, {"R", {1, 0, 0, 0, 1, 0, 0, 0, 1}}, {"color", {1, 0.5, 0.25}},
+                                             {"energy", 4 * 4 * pi2}}})}};
+        json lp = geoexchange::lightNodeParams(imp);
+        CHECK(lp["light_type"] == "spot");
+        CHECK(lp["intensity"].is_number() && near(lp["intensity"].get<double>(), 4));
+        CHECK(near(lp["color"][1].get<double>(), 0.5));
+        CHECK(lp["translate"][2].is_object());  // z moves: keyed
+        CHECK(lp["cast_shadows"] == false);
+        Node* fill = c->addNode("Light", "fill", lp, json::object());
+        auto fl = geo::lightOf(fill, 1);
+        CHECK(fl && fl->type == geo::Light::Spot && near(fl->color.x, 4) && near(fl->cone, 40) && !fl->shadows);
+        CHECK(near(geo::worldMatrix(fill, 2).translation().z, 4));
+        // a camera from a file: keyed where it moves
+        json cam = {{"name", "shotCam"}, {"near", 0.5}, {"far", 1000.0},
+                    {"frames", json::array({{{"frame", 1}, {"t", {0, 0, 5}}, {"R", {1, 0, 0, 0, 1, 0, 0, 0, 1}}, {"focal", 35.0},
+                                             {"haperture", 36.0}, {"vaperture", 24.0}},
+                                            {{"frame", 2}, {"t", {1, 0, 5}}, {"R", {1, 0, 0, 0, 1, 0, 0, 0, 1}}, {"focal", 35.0},
+                                             {"haperture", 36.0}, {"vaperture", 24.0}}})}};
+        json cp = geoexchange::cameraNodeParams(cam);
+        CHECK(cp["translate"][0].is_object());
+        CHECK(near(cp["focal"].get<double>(), 35) && near(cp["near"].get<double>(), 0.5));
+        CHECK(!cp.contains("points") && !cp.contains("camera_from"));
+        // meshes as the Blender side reads and writes them, normals included
+        auto m = geo::meshOf(c->find("Card1"), 1, 0.5);
+        CHECK(m && m->triangles() > 0);
+        if (m) {
+            const std::string mp = geoexchange::writeMesh(*m, d);
+            CHECK(geoexchange::writeMesh(*m, d) == mp);  // named by its contents
+            auto back = geoexchange::readMesh(mp, nullptr);
+            CHECK(back && back->P == m->P && back->UV == m->UV && back->N == m->N);
+            // a file's frames: each mesh from its frame on, held outside the range, "" = nothing there
+            geoexchange::Imported im;
+            im.dir = d;
+            im.first = 1;
+            im.last = 3;
+            im.frames = {{1, std::filesystem::path(mp).filename().string()}, {3, ""}};
+            CHECK(geoexchange::meshAt(im, 0, nullptr)->triangles() == m->triangles());
+            CHECK(geoexchange::meshAt(im, 2, nullptr)->triangles() == m->triangles());
+            CHECK(geoexchange::meshAt(im, 3, nullptr)->triangles() == 0);
+            CHECK(geoexchange::meshAt(im, 9, nullptr)->triangles() == 0);
+        }
+        CHECK(geoexchange::viaBlender("a/b.ABC") && geoexchange::viaBlender("x.usdz") && geoexchange::viaBlender("x.glb"));
+        CHECK(!geoexchange::viaBlender("x.obj"));
+        CHECK(std::string(geoexchange::importScript()).find("index.json") != std::string::npos);
+        // WriteGeo: renders like a Write; a file it can't write is an error before anything renders
+        Node* w = c->addNode("WriteGeo", "WriteGeo", {{"file", d + "/scene.xyz"}}, json::object());
+        c->setInput(w, 0, c->find("Move"));
+        CHECK(w->isExecutable());
+        bool threw = false;
+        try {
+            w->beginExecute(e, 1, 2);
+        } catch (const std::exception& ex) {
+            threw = std::string(ex.what()).find(".abc") != std::string::npos;
+        }
+        CHECK(threw);
+        bool once = false;  // execute() outside a render: a clear error
+        try {
+            w->execute(e, 1);
+        } catch (const std::exception& ex) {
+            once = std::string(ex.what()).find("range") != std::string::npos;
+        }
+        CHECK(once);
+        std::filesystem::remove_all(dir);
+    });
+
     test("SetMetadata / CopyMetadata, and metadata into and out of EXR headers (#99)", [] {
         const auto dir = std::filesystem::temp_directory_path() / "welder_md_test";
         std::filesystem::create_directories(dir);

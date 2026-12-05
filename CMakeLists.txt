@@ -145,6 +145,7 @@ add_library(strata_core STATIC
   src/nodes/Geo.cpp
   src/nodes/Scene3D.cpp
   src/nodes/SceneImport.cpp
+  src/nodes/GeoExchange.cpp
   src/nodes/VanishCam.cpp
   third_party/ufbx/ufbx.c
   src/nodes/Scanline.cpp
@@ -296,6 +297,13 @@ file(WRITE ${CMAKE_CURRENT_BINARY_DIR}/generated/BlenderBridgeScript.h.tmp
 configure_file(${CMAKE_CURRENT_BINARY_DIR}/generated/BlenderBridgeScript.h.tmp
                ${CMAKE_CURRENT_BINARY_DIR}/generated/BlenderBridgeScript.h COPYONLY)
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/blender/strata_bridge.py)
+# ReadGeo's reader for Alembic / USD / FBX / glTF (run in Blender)
+file(READ ${CMAKE_CURRENT_SOURCE_DIR}/blender/strata_geo_import.py STRATA_GEO_IMPORT_PY)
+file(WRITE ${CMAKE_CURRENT_BINARY_DIR}/generated/GeoImportScript.h.tmp
+     "// Generated from blender/strata_geo_import.py\n#pragma once\nstatic const char* const kStrataGeoImportScript = R\"STRATAPY(${STRATA_GEO_IMPORT_PY})STRATAPY\";\n")
+configure_file(${CMAKE_CURRENT_BINARY_DIR}/generated/GeoImportScript.h.tmp
+               ${CMAKE_CURRENT_BINARY_DIR}/generated/GeoImportScript.h COPYONLY)
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/blender/strata_geo_import.py)
 target_include_directories(strata_core PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/generated)
 
 # ---------------------------------------------------------------- FFmpeg (optional: movie Read / Write)
@@ -486,6 +494,10 @@ if(Python3_FOUND)
   # F3: `welder compare` and tools/nk_compare.py (.nk imports against reference renders)
   add_test(NAME nk_compare
            COMMAND ${CMAKE_COMMAND} -E env WELDER_BIN=$<TARGET_FILE:welder> ${Python3_EXECUTABLE} -m unittest tests/test_nk_compare.py
+           WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
+  # R11: WriteGeo / ReadGeo / BlenderRender lights through a real Blender (skipped without one)
+  add_test(NAME geo_exchange
+           COMMAND ${CMAKE_COMMAND} -E env WELDER_BIN=$<TARGET_FILE:welder> ${Python3_EXECUTABLE} -m unittest tests/test_geo_exchange.py
            WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
   # The user manual (Help > User Manual) beside the built editor; the packages make their own.
   if(WIN32)

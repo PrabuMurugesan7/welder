@@ -58,7 +58,8 @@
 - [ ] 3D next: lights and shading, ReadGeo for FBX / Alembic, motion blur in ScanlineRender, point-cloud geometry, snapping, a camera's view with the plate behind it
 - [x] AI nodes on an ML worker (Python, the user's GPU): AlphaGen and LTX-2.5 IC-LoRAs, GaussianSplat training with joint camera refinement, Reconstruct (MapAnything feed-forward cameras / depth / points), NeRF with BARF-style camera optimisation; ReadSplat / SplatRender; in-panel model downloads
 - [x] BlenderRender: Cycles / EEVEE renders through the Welder camera with Welder geometry (visible, shadow catcher, holdout; textures and Project3D projections), cached frames, passes as channels
-- [ ] Blender next: lights and cameras from Welder 3D lights, Alembic / USD exchange, render on another machine
+- [x] Blender lights and exchange: Light node (point / spot / directional / area, in the 3D viewer) lit in BlenderRender with matching units; the scene's cameras sent along; WriteGeo exports geometry, cameras, lights and axes, animated, as Alembic / USD / FBX / .blend; ReadGeo reads Alembic / USD / FBX / glTF (animated) and makes Camera / Light nodes from the file
+- [ ] Blender next: render on another machine; lights in ScanlineRender
 - [ ] AI next: LTX text / image to video, splats in ScanlineRender (with geometry), splat editing (crop boxes), remote workers
 - [x] Deep compositing, part 1: deep samples through the graph (any flat node sees them flattened), DeepRead (deep scanline / tiled EXR), DeepToImage, deep EXR writing (Write with deep on; DeepWrite in 0.2.6)
 - [x] Deep compositing, part 2: DeepMerge (combine / plus / holdout; volumes split where they overlap), DeepHoldout, DeepFromImage, DeepRecolor, DeepGrade, DeepColorCorrect, DeepTransform, DeepCrop, DeepReformat

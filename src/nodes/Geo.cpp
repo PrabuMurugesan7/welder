@@ -19,6 +19,7 @@
 #include "DeepNodes.h"
 #include "PointMesh.h"
 #include "MeshEdit.h"
+#include "GeoExchange.h"
 
 namespace strata::geo {
 
@@ -113,7 +114,7 @@ M4 localMatrix(const Params& p, double f) {
 int axisInput(const Node* n) {
     if (!n) return -1;
     const std::string& t = n->type;
-    if (t == "Axis" || t == "Camera" || t == "ReadSplat") return 0;
+    if (t == "Axis" || t == "Camera" || t == "ReadSplat" || t == "Light") return 0;
     if (isGeometry(n) || t == "TransformGeo") return 1;
     return -1;
 }
@@ -146,10 +147,10 @@ bool isGeometry(const Node* n) {
 bool isGeoFlow(const Node* n) { return n && (isGeometry(n) || n->type == "TransformGeo" || n->type == "Scene"); }
 bool isTransformable(const Node* n) {
     return n && (isGeometry(n) || n->type == "Axis" || n->type == "Camera" || n->type == "TransformGeo" ||
-                 n->type == "ReadSplat");
+                 n->type == "ReadSplat" || n->type == "Light");
 }
 bool is3D(const Node* n) {
-    return n && (isGeoFlow(n) || n->type == "Axis" || n->type == "Camera" || n->type == "ScanlineRender" ||
+    return n && (isGeoFlow(n) || n->type == "Axis" || n->type == "Camera" || n->type == "Light" || n->type == "ScanlineRender" ||
                  n->type == "Project3D" || n->type == "ReadSplat" || n->type == "SplatRender" ||
                  n->type == "GaussianSplat" || n->type == "Reconstruct" || n->type == "NeRF" || n->type == "DeepToPoints");
 }
@@ -363,6 +364,12 @@ public:
     std::string inputLabel(int) const override { return "axis"; }
 };
 
+class LightNode : public Node3D {
+public:
+    int maxInputs() const override { return 1; }
+    std::string inputLabel(int) const override { return "axis"; }
+};
+
 class CameraNode : public Node3D, public cam3d::CameraSource {
 public:
     int maxInputs() const override { return 1; }
@@ -439,15 +446,72 @@ public:
                             (int)params.num("columns", f, 30), params.flag("close_top", false), params.flag("close_bottom", false));
     }
 };
+// ReadGeo: OBJ here; Alembic / USD / FBX / glTF read through Blender (GeoExchange.h), animated.
 class ReadGeoNode : public GeoNode {
 public:
-    Mesh build(double, double, std::string* err) override {
+    std::string path() const {
         std::string p = params.str("file", "");
+        return p.empty() || !comp ? p : comp->resolvePath(p);
+    }
+    // the file read through Blender (null for OBJ, or when it can't be read: err says why)
+    std::shared_ptr<const geoexchange::Imported> imported(std::string* err) const {
+        const std::string p = path();
+        if (p.empty() || !geoexchange::viaBlender(p)) return nullptr;
+        return geoexchange::import(p, err);
+    }
+    bool timeDependent() const override {
+        if (GeoNode::timeDependent()) return true;
+        const std::string p = path();
+        if (p.empty() || !geoexchange::viaBlender(p)) return false;
+        std::string err;
+        auto im = geoexchange::import(p, &err);
+        return im && im->animated();
+    }
+    std::string meshKey() override {
+        const std::string p = path();
+        std::error_code ec;
+        auto t = std::filesystem::last_write_time(std::filesystem::u8path(p), ec);
+        return ec ? std::string("-") : std::to_string((long long)t.time_since_epoch().count());
+    }
+    Mesh build(double f, double, std::string* err) override {
+        const std::string p = path();
+        setInfo("");
         if (p.empty()) return Mesh();
-        if (comp) p = comp->resolvePath(p);
+        if (geoexchange::viaBlender(p)) {
+            setInfo("reading through Blender...");
+            auto im = geoexchange::import(p, err);
+            if (!im) {
+                setInfo("");
+                return Mesh();
+            }
+            auto m = geoexchange::meshAt(*im, f, err);
+            char b[200];
+            std::snprintf(b, sizeof b, "%d object%s, %d triangles%s%s", im->objects, im->objects == 1 ? "" : "s",
+                          m ? (int)m->triangles() : 0, im->animated() ? (", frames " + std::to_string(im->first) + "-" + std::to_string(im->last)).c_str() : "",
+                          (im->cameras.size() + im->lights.size())
+                              ? (", " + std::to_string(im->cameras.size()) + " camera" + (im->cameras.size() == 1 ? "" : "s") + ", " +
+                                 std::to_string(im->lights.size()) + " light" + (im->lights.size() == 1 ? "" : "s"))
+                                    .c_str()
+                              : "");
+            setInfo(b);
+            return m ? *m : Mesh();
+        }
         auto m = loadObj(p, err);
+        if (m) setInfo(std::to_string(m->triangles()) + " triangles");
         return m ? *m : Mesh();
     }
+    std::string info() {
+        std::lock_guard<std::mutex> l(infoM_);
+        return info_;
+    }
+
+private:
+    void setInfo(const std::string& s) {
+        std::lock_guard<std::mutex> l(infoM_);
+        info_ = s;
+    }
+    std::mutex infoM_;
+    std::string info_;
 };
 
 // Rough geometry from a CameraTracker's solved points (PointMesh.h).
@@ -598,6 +662,7 @@ std::string meshStatus(Node* n, double frame) {
     if (!e.empty()) return "error: " + e;
     if (auto* p = dynamic_cast<PointsToMeshNode*>(n)) return p->info();
     if (auto* p = dynamic_cast<EditMeshNode*>(n)) return p->info();
+    if (auto* p = dynamic_cast<ReadGeoNode*>(n)) return p->info();
     return "";
 }
 
@@ -683,6 +748,79 @@ std::vector<Object> geometryOf(Node* n, double f, Engine* e) {
     return r;
 }
 
+const char* Light::typeName(Type t) {
+    switch (t) {
+        case Spot: return "spot";
+        case Directional: return "directional";
+        case Area: return "area";
+        default: return "point";
+    }
+}
+
+std::optional<Light> lightOf(Node* n, double f) {
+    if (!n || n->type != "Light" || n->disabled()) return std::nullopt;
+    const Params& p = n->params;
+    Light l;
+    const std::string t = p.str("light_type", "point");
+    l.type = t == "spot" ? Light::Spot : t == "directional" ? Light::Directional : t == "area" ? Light::Area : Light::Point;
+    auto c = p.vec<4>("color", f, {1, 1, 1, 1});
+    const double k = p.num("intensity", f, 1) * std::pow(2.0, p.num("exposure", f, 0));
+    l.color = V3(c[0] * k, c[1] * k, c[2] * k);
+    l.cone = std::clamp(p.num("cone_angle", f, 30), 1.0, 180.0);
+    l.penumbra = std::clamp(p.num("penumbra", f, 0.15), 0.0, 1.0);
+    auto sz = p.vec<2>("size", f, {1, 1});
+    l.sizeX = std::max(1e-4, sz[0]);
+    l.sizeY = std::max(1e-4, sz[1]);
+    l.disk = p.str("shape", "rectangle") == "disk";
+    l.radius = std::max(0.0, l.type == Light::Directional ? p.num("angle", f, 0.5) : p.num("radius", f, 0.05));
+    l.shadows = p.flag("cast_shadows", true);
+    return l;
+}
+
+namespace {
+
+bool isCameraNode(const Node* n) {
+    return n && (n->type == "Camera" || n->type == "CameraTracker" || n->type == "VanishingCamera");
+}
+
+void collectScene(Node* n, double f, Engine* e, const M4& xf, SceneData& s, std::set<Node*>& seen, int depth) {
+    if (!n || depth > 64) return;
+    if (n->disabled()) {
+        if (n->type == "TransformGeo") collectScene(n->input(0), f, e, xf, s, seen, depth + 1);
+        return;
+    }
+    if (isGeometry(n)) {
+        collect(n, f, e, xf, s.objects, depth);
+    } else if (n->type == "TransformGeo") {
+        collectScene(n->input(0), f, e, xf * worldMatrix(n, f), s, seen, depth + 1);
+    } else if (n->type == "Scene") {
+        for (Node* in : n->inputs) collectScene(in, f, e, xf, s, seen, depth + 1);
+    } else if (n->type == "ScanlineRender") {
+        collectScene(n->input(1), f, e, xf, s, seen, depth + 1);
+    } else if (n->type == "Light") {
+        if (auto l = lightOf(n, f)) s.lights.push_back({n, xf * worldMatrix(n, f), *l});
+    } else if (n->type == "Axis") {
+        if (seen.insert(n).second) s.axes.push_back({n, xf * worldMatrix(n, f)});
+    } else if (isCameraNode(n)) {
+        if (!seen.insert(n).second) return;
+        if (auto c = cam3d::cameraAt(n, f)) {
+            cam3d::Camera cam = *c;
+            cam.C = xf.point(cam.C);
+            cam.R = cam3d::orthonormalize(xf.linear() * cam.R);
+            s.cameras.push_back({n, cam});
+        }
+    }
+}
+
+}  // namespace
+
+SceneData sceneOf(Node* n, double f, Engine* e) {
+    SceneData s;
+    std::set<Node*> seen;
+    collectScene(n, f, e, M4(), s, seen, 0);
+    return s;
+}
+
 SceneData viewerScene(Comp& comp, Node* n, double f, Engine* e) {
     SceneData s;
     // everything upstream of n
@@ -731,6 +869,8 @@ SceneData viewerScene(Comp& comp, Node* n, double f, Engine* e) {
             if (auto c = cam3d::cameraAt(x, f)) s.cameras.push_back({x, *c});
         }
         if (x->type == "Axis" && !x->disabled()) s.axes.push_back({x, worldMatrix(x, f)});
+        if (x->type == "Light")
+            if (auto l = lightOf(x, f)) s.lights.push_back({x, worldMatrix(x, f), *l});
         if (x->type == "Scene3D" && !x->disabled()) {
             if (auto* src = dynamic_cast<scene3d::SceneSource*>(x)) {
                 scene3d::Snapshot sn = src->scene(f);
@@ -864,6 +1004,7 @@ void register3DNodes() {
     auto& r = NodeRegistry::instance();
     r.add("Axis", [] { return std::make_unique<AxisNode>(); });
     r.add("Camera", [] { return std::make_unique<CameraNode>(); });
+    r.add("Light", [] { return std::make_unique<LightNode>(); });
     r.add("Card", [] { return std::make_unique<CardNode>(); });
     r.add("Cube", [] { return std::make_unique<CubeNode>(); });
     r.add("Sphere", [] { return std::make_unique<SphereNode>(); });
