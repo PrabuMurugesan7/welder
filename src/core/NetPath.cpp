@@ -65,7 +65,7 @@ bool driveLetterPath(const std::string& p) {
 }  // namespace
 
 bool& enabled() {
-    static bool on = true;
+    static bool on = false;
     return on;
 }
 

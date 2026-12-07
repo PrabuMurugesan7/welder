@@ -34,7 +34,7 @@ __all__ = [
     "WelderError", "Comp", "Node", "Knob",
     "comp", "open", "new", "message", "batch", "info", "connected",
     "selected", "select", "frame", "set_frame", "view", "viewed", "show_panel",
-    "this_node", "on", "run_callbacks", "Event", "EVENTS",
+    "this_node", "on", "run_callbacks", "Event", "EVENTS", "menu",
 ]
 
 
@@ -277,6 +277,65 @@ def _matches(h, ev):
     if knob and ev.get("knob") != knob:
         return False
     return True
+
+
+def _menu_path(name):
+    if not isinstance(name, str):
+        raise TypeError("Menu paths must be strings")
+    path = tuple(name.split("/"))
+    if any(not part.strip() for part in path):
+        raise ValueError("Menu paths must have non-empty names")
+    return path
+
+
+def _menu_request(action, path, **params):
+    return _call("editor.menu", {"action": action, "path": list(path), **params})
+
+
+class _MenuItem:
+    def __init__(self, path):
+        self._path = path
+
+    def remove(self):
+        """Remove this item or menu. Return whether it existed."""
+        return _menu_request("remove", self._path)
+
+
+class _ScriptMenu(_MenuItem):
+    def add_menu(self, name):
+        """Create or get a submenu by name or a relative slash-separated path."""
+        path = self._path + _menu_path(name)
+        _menu_request("menu", path)
+        return _ScriptMenu(path)
+
+    def add_command(self, label, code):
+        """Add or update an item that runs Python source when clicked."""
+        if not isinstance(code, str):
+            raise TypeError("add_command() expects Python source as a string")
+        path = self._path + _menu_path(label)
+        _menu_request("command", path, code=code)
+        return _MenuItem(path)
+
+    def find_item(self, name):
+        """Find an existing submenu or command, or return None."""
+        path = self._path + _menu_path(name)
+        kind = _menu_request("find", path)
+        if kind == "menu":
+            return _ScriptMenu(path)
+        if kind == "command":
+            return _MenuItem(path)
+        return None
+
+    def remove_item(self, name):
+        """Remove a submenu or command by relative path."""
+        return _menu_request("remove", self._path + _menu_path(name))
+
+
+def menu(title):
+    """Create or get a main menu or a slash-separated path under one."""
+    path = _menu_path(title)
+    _menu_request("menu", path)
+    return _ScriptMenu(path)
 
 
 def run_callbacks():

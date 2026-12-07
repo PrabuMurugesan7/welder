@@ -53,6 +53,23 @@ bool setReferenceFields(bool enabled) { bool old=gReferenceFields;gReferenceFiel
 float setLabelWidth(float width) { float old=gLabelWidth; gLabelWidth=width; return old; }
 float labelWidth() { return gLabelWidth > 0 ? gLabelWidth : std::round(ImGui::GetFontSize() * 9.0f); }
 
+void scriptingTooltip(const char* name, const char* access, const char* help, const char* detail) {
+    if (!ImGui::BeginTooltipEx(ImGuiTooltipFlags_OverridePrevious, ImGuiWindowFlags_None)) return;
+    ImGui::PushFont(theme().medium, 0.0f);
+    ImGui::PushStyleColor(ImGuiCol_Text, theme().accent);
+    ImGui::TextUnformatted(name);
+    ImGui::PopStyleColor();
+    ImGui::PopFont();
+
+    ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + ImGui::GetFontSize() * 30.0f);
+    if (help && *help) ImGui::TextUnformatted(help);
+    if (detail && *detail) ImGui::TextUnformatted(detail);
+    ImGui::Spacing();
+    ImGui::TextDisabled("%s", access);
+    ImGui::PopTextWrapPos();
+    ImGui::EndTooltip();
+}
+
 void rowLabel(const char* text, const char* tip) {
     ImGui::AlignTextToFramePadding();
     const float room = labelWidth() - ImGui::GetCursorPosX() - 6;

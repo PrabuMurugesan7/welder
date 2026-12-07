@@ -53,6 +53,37 @@ and colours, strings for files and choices.
   else the one that comes with Welder, else `python3` from `PATH`.
 * `welder_ui shot.weld --run-script setup.py` runs a script once the comp is open.
 
+## Custom menus
+
+Create menus from the Script Editor, a menu command, or `init.py`. Startup registration
+makes your tools available every time Welder opens. To try it immediately, run this in
+the Script Editor:
+
+```python
+import welder
+
+tools = welder.menu("PFxTools")
+shot = tools.add_menu("Shot")
+shot.add_command(
+    "Set Frame Range",
+    "import welder\nwelder.comp().frame_range = (1001, 1100)",
+)
+welder.menu("Edit").add_command(
+    "Print Frame Range",
+    "import welder\nprint(welder.comp().frame_range)",
+)
+```
+
+Use `welder.menu("PFxTools/Shot")` to address the submenu by path. Use
+`tools.find_item("Shot/Set Frame Range")` to look up a command, or
+`tools.remove_item("Shot/Set Frame Range")` to remove it. Registering an existing
+command label again updates its Python source.
+
+Menu commands run as separate scripts when clicked, with output in the Script Editor.
+Pass Python source as a string. You can append custom items to built-in main menus.
+Menus registered in the Script Editor last for the current Welder session. Restarting
+`init.py` refreshes the items it registered.
+
 ## Callbacks
 
 `init.py` registers handlers with `welder.on()`, then calls `welder.run_callbacks()`, and stays

@@ -24,7 +24,9 @@ struct EditorState {
     bool loaded = false;
     bool dirty = false;          // not written to script_editor.py yet
     std::string file;            // the .py it was opened from / saved to ("" = the scratch buffer)
+    std::string outputText;
     uint64_t shownSerial = 0;
+    float outputRatio = 0.42f;
     bool history=true;
     bool wasRunning=false;
     bool follow = true;          // the output scrolls with new lines
@@ -226,35 +228,46 @@ void drawScriptEditor(App& app, UiState& ui) {
         ImGui::TextDisabled(cb.watchCount() ? "| callbacks on (%d)" : "| init.py running", cb.watchCount());
         if (ImGui::IsItemHovered()) ImGui::SetTooltip("init.py is connected: its welder.on() handlers run as events happen (Scripts menu: stop or restart)");
     }
-    const float availableHeight = ImGui::GetContentRegionAvail().y - ImGui::GetStyle().ItemSpacing.y;
-    const float outputHeight = std::max(1.0f, availableHeight * 0.42f);
-    ImGui::BeginChild("##out", ImVec2(-1, outputHeight), ImGuiChildFlags_Borders, ImGuiWindowFlags_HorizontalScrollbar);
-    const std::string& out = r.output();
-    // tracebacks and Welder's own failure notes in red
-    size_t pos = 0;
-    bool inTrace = false;
-    while (pos < out.size()) {
-        size_t e = out.find('\n', pos);
-        if (e == std::string::npos) e = out.size();
-        const std::string_view line(out.data() + pos, e - pos);
-        if (line.rfind("Traceback", 0) == 0) inTrace = true;
-        const bool note = line.rfind("[", 0) == 0;
-        const bool bad = inTrace || (note && (line.find("exited with") != std::string_view::npos || line.find("cannot") != std::string_view::npos ||
-                                              line.find("stopped") != std::string_view::npos));
-        if (bad) ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1, .5f, .45f, 1));
-        else if (note) ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
-        ImGui::TextUnformatted(line.data(), line.data() + line.size());
-        if (bad || note) ImGui::PopStyleColor();
-        // a traceback ends at its exception line (not indented)
-        if (inTrace && line.rfind("Traceback", 0) != 0 && !line.empty() && line[0] != ' ') inTrace = false;
-        pos = e + 1;
-    }
-    if (r.outputSerial() != s.shownSerial) {
+    const ImVec2 available = ImGui::GetContentRegionAvail();
+    const float spacing = ImGui::GetStyle().ItemSpacing.y;
+    const float dividerHeight = std::max(4.0f, ImGui::GetFontSize() * 0.35f);
+    const float paneHeight = std::max(2.0f, available.y - dividerHeight - 2 * spacing);
+    const float minHeight = std::min(paneHeight * 0.5f, ImGui::GetTextLineHeight() * 3);
+    float outputHeight = std::clamp(paneHeight * s.outputRatio, minHeight, paneHeight - minHeight);
+    float codeHeight = paneHeight - outputHeight;
+    const ImVec2 top = ImGui::GetCursorScreenPos();
+    const float dividerY = top.y + outputHeight + spacing;
+    const ImRect divider(top.x, dividerY, top.x + std::max(1.0f, available.x), dividerY + dividerHeight);
+    if (ImGui::SplitterBehavior(divider, ImGui::GetID("##outputDivider"), ImGuiAxis_Y,
+                                &outputHeight, &codeHeight, minHeight, minHeight, 0.0f, 0.0f))
+        s.outputRatio = outputHeight / paneHeight;
+
+    const ImGuiID outputId = ImGui::GetID("##out");
+    const bool outputActive = ImGui::GetActiveID() == outputId;
+    const ImGuiInputTextState* outputState = outputActive ? ImGui::GetInputTextState(outputId) : nullptr;
+    // Keep selection offsets stable while the runner appends or trims its log.
+    const bool outputChanged = r.outputSerial() != s.shownSerial && !(outputState && outputState->HasSelection());
+    if (outputChanged) {
+        s.outputText = r.output();
         s.shownSerial = r.outputSerial();
-        if (s.follow) ImGui::SetScrollHereY(1.0f);
     }
-    s.follow = ImGui::GetScrollY() >= ImGui::GetScrollMaxY() - 5;
-    ImGui::EndChild();
+
+    ImGui::PushFont(preferenceFont(app.preferences.value("script_font", std::string("Courier New"))),
+                    uiFontPixels(app.preferences.value("script_font_size", 10.f), theme().uiScale));
+    ImGuiWindow* parent = ImGui::GetCurrentWindow();
+    const int childCount = parent->DC.ChildWindows.Size;
+    ImGui::InputTextMultiline("##out", s.outputText.data(), s.outputText.size() + 1, ImVec2(-1, outputHeight),
+                              ImGuiInputTextFlags_ReadOnly | ImGuiInputTextFlags_WordWrap);
+    if (parent->DC.ChildWindows.Size > childCount) {
+        ImGuiWindow* output = parent->DC.ChildWindows.back();
+        if (output->ChildId == outputId) {
+            const bool atBottom = output->Scroll.y >= output->ScrollMax.y - 5;
+            if (outputChanged && s.follow && !ImGui::IsItemActive() && atBottom)
+                ImGui::SetScrollY(output, output->DC.CursorMaxPos.y - output->DC.CursorStartPos.y);
+            s.follow = atBottom;
+        }
+    }
+    ImGui::Dummy(ImVec2(std::max(1.0f, available.x), dividerHeight));
 
     const ImGuiID runShortcutId = ImGui::GetID("##runShortcut");
     bool runRequested = false;
@@ -267,9 +280,7 @@ void drawScriptEditor(App& app, UiState& ui) {
             }
         }
     }
-    const float codeHeight = std::max(1.0f, ImGui::GetContentRegionAvail().y);
-    ImGui::PushFont(preferenceFont(app.preferences.value("script_font",std::string("Courier New"))),uiFontPixels(app.preferences.value("script_font_size",10.f),theme().uiScale));
-    if (ImGui::InputTextMultiline("##code", s.code.data(), s.code.capacity() + 1, ImVec2(-1, codeHeight),
+    if (ImGui::InputTextMultiline("##code", s.code.data(), s.code.capacity() + 1, ImVec2(-1, std::max(1.0f, codeHeight)),
                                   ImGuiInputTextFlags_AllowTabInput | ImGuiInputTextFlags_CallbackResize, resizeCb, &s.code))
         s.dirty = true;
     ImGui::PopFont();

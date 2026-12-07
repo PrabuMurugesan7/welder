@@ -610,27 +610,13 @@ void buttonAction(Ctx& c, const std::string& action);
 
 void knobTooltip(const Ctx& c, const KnobDef& k, const std::string& detail = {}) {
     if (k.name.empty() || k.type == Knob::Info || !ImGui::IsItemHovered(ImGuiHoveredFlags_ForTooltip)) return;
-    if (!ImGui::BeginTooltipEx(ImGuiTooltipFlags_OverridePrevious, ImGuiWindowFlags_None)) return;
-
     const bool ofx = k.name.rfind("values/", 0) == 0;
     const std::string name = ofx ? k.name.substr(7) : k.name;
-    ImGui::PushFont(theme().medium, 0.0f);
-    ImGui::PushStyleColor(ImGuiCol_Text, theme().accent);
-    ImGui::TextUnformatted(name.c_str());
-    ImGui::PopStyleColor();
-    ImGui::PopFont();
-
     const std::string node = "welder.comp()[" + json(c.node->name).dump() + "]";
     const std::string key = json(name).dump();
     const std::string access = ofx ? "(" + node + "[\"values\"].raw or {}).get(" + key + ")"
                                    : node + "[" + key + "]";
-    ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + ImGui::GetFontSize() * 30.0f);
-    if (!k.tip.empty()) ImGui::TextUnformatted(k.tip.c_str());
-    if (!detail.empty()) ImGui::TextUnformatted(detail.c_str());
-    ImGui::Spacing();
-    ImGui::TextDisabled("%s", access.c_str());
-    ImGui::PopTextWrapPos();
-    ImGui::EndTooltip();
+    kit::scriptingTooltip(name.c_str(), access.c_str(), k.tip.c_str(), detail.c_str());
 }
 
 void label(const Ctx& c, const KnobDef& k) {
@@ -4291,13 +4277,26 @@ void buttonAction(Ctx& c, const std::string& action) {
     }
 }
 
+std::string writePathType(const std::string& file, const std::string& fallback) {
+    const std::string filename = std::filesystem::path(file).filename().string();
+    const auto dot = filename.rfind('.');
+    // A leading dot is a format hint in Write, even before a basename is entered.
+    std::string type = dot != std::string::npos && dot + 1 < filename.size()
+                           ? filename.substr(dot + 1)
+                           : fallback;
+    for (char& ch : type) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    if (type == "jpg") return "jpeg";
+    if (type == "tif") return "tiff";
+    if (type == "tga") return "targa";
+    return type;
+}
+
 // A tab's knobs. A divider with a title opens a card (collapsible, titled) that
 // holds the knobs up to the next divider; "@card" opens one with no title; an
 // untitled divider is a line.
 void drawKnobs(Ctx& c, const NodeDef& def, const std::string& tab) {
     if(c.node->type=="Write"){
-        auto extension=[&]{std::string ext=std::filesystem::path(c.node->params.str("file")).extension().string();if(!ext.empty())ext.erase(ext.begin());if(ext.empty())ext=c.node->params.str("file_type");for(char& ch:ext)ch=(char)std::tolower((unsigned char)ch);return ext=="jpg"?std::string("jpeg"):ext=="tif"?std::string("tiff"):ext=="tga"?std::string("targa"):ext;};
-        const std::string ext=extension();
+        const std::string ext = writePathType(c.node->params.str("file"), c.node->params.str("file_type"));
         const bool isMovieOutput=ext=="mov" || ext=="mp4" || ext=="mxf" || ext=="mkv" || ext=="avi";
         auto set=[&](const std::string& key,json value){c.app.checkpoint();change(c,key,[value](json& v){v=value;});};
         auto section=[&](const char* text){
@@ -4370,7 +4369,10 @@ void drawKnobs(Ctx& c, const NodeDef& def, const std::string& tab) {
                 const auto size=ImGui::CalcTextSize("main");d->AddText(ImVec2(p.x+(w-size.x)*.5f,p.y+ImGui::GetStyle().FramePadding.y),theme().text,"main");ImGui::SameLine(0,3);if(ImGui::SmallButton("=##writeViews"))ImGui::OpenPopup("write_views_menu");if(ImGui::BeginPopup("write_views_menu")){if(ImGui::Selectable("Reset to main view"))set("views","main");ImGui::EndPopup();}return;
             }
             if(k.type==Knob::Choice){
-                ImGui::PushID(name);label(c, k);const auto raw=getString(c.node,k.name,k.def.is_string()?k.def.get<std::string>():"");
+                ImGui::PushID(name);
+                label(c, k);
+                std::string raw = getString(c.node, k.name, k.def.is_string() ? k.def.get<std::string>() : "");
+                if (k.name == "file_type" && raw.empty()) raw = ext;
                 std::vector<std::pair<std::string,std::string>> options;for(const auto& v:k.options)options.emplace_back(v,optionLabel(name,v));
                 combo("##choice",optionLabel(name,raw),k.width>0?k.width:140,options,[&](const std::string& value){set(name,value);},[&](const std::string& value){return k.name!="file_type" || value.empty() || value=="null" || value=="exr" || value=="dpx" || value=="cin" || value=="hdr" || value=="jpeg" || value=="mov" || value=="mp4" || value=="mxf" || value=="png" || value=="targa" || value=="tiff" || value=="bmp" || value=="mkv" || value=="avi";});
                 ImGui::PopID();return;

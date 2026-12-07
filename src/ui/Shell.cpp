@@ -363,6 +363,35 @@ std::string workspaceLayout(int slot) {
     return readWorkspace(slot, nullptr, &ini) ? ini : "";
 }
 
+static void drawPythonMenuItems(App& app, UiState& ui, const ScriptRunner::MenuItem& menu,
+                                const std::string& prefix = "") {
+    ScriptRunner& scripts = ScriptRunner::instance();
+    const std::string path = prefix + menu.label + " / ";
+    for (const auto& item : menu.children) {
+        if (item.code.empty()) {
+            if (ImGui::BeginMenu(item.label.c_str())) {
+                drawPythonMenuItems(app, ui, item, path);
+                ImGui::EndMenu();
+            }
+        } else if (ImGui::MenuItem(item.label.c_str(), nullptr, false, !scripts.running())) {
+            ui.openScriptEditor();
+            scripts.runCode(app, item.code, path + item.label);
+        }
+    }
+}
+
+static void drawPythonMenuExtension(App& app, UiState& ui, const char* title) {
+    for (const auto& menu : ScriptRunner::menus()) {
+        if (menu.label == title && !menu.children.empty()) {
+            ImGui::Separator();
+            ImGui::PushID("##pythonMenu");
+            drawPythonMenuItems(app, ui, menu);
+            ImGui::PopID();
+            break;
+        }
+    }
+}
+
 void drawMenuBar(App& app, UiState& ui) {
     drawSaveWorkspace(app, ui);
     tickUpdates(app, ui);
@@ -421,6 +450,7 @@ void drawMenuBar(App& app, UiState& ui) {
         ImGui::Separator();
         if (ImGui::MenuItem("Close Comp", "Ctrl+W")) ui.dropOpenComp = kNewComp;
         if (ImGui::MenuItem("Quit", "Ctrl+Q")) ui.requestQuit = true;
+        drawPythonMenuExtension(app, ui, "File");
         ImGui::EndMenu();
     }
     if (ImGui::BeginMenu("Edit")) {
@@ -438,6 +468,7 @@ void drawMenuBar(App& app, UiState& ui) {
         ImGui::Separator();
         if (ImGui::MenuItem("Project Settings...", "S")) app.openPanel(App::kProjectPanel);
         if (ImGui::MenuItem("Preferences...", "Shift+S")) ui.showPrefs = true;
+        drawPythonMenuExtension(app, ui, "Edit");
         ImGui::EndMenu();
     }
     if (ImGui::BeginMenu("Workspace")) {
@@ -474,6 +505,7 @@ void drawMenuBar(App& app, UiState& ui) {
                 ui.focusPanel = w;
             }
         drawScriptsMenu(app,ui);
+        drawPythonMenuExtension(app, ui, "Workspace");
         ImGui::EndMenu();
     }
     if (ImGui::BeginMenu("Viewer")) {
@@ -537,6 +569,7 @@ void drawMenuBar(App& app, UiState& ui) {
             ui.showPerf = !ui.showPerf;
             app.setProfiling(ui.showPerf);
         }
+        drawPythonMenuExtension(app, ui, "Viewer");
         ImGui::EndMenu();
     }
     if (ImGui::BeginMenu("Render")) {
@@ -572,11 +605,13 @@ void drawMenuBar(App& app, UiState& ui) {
             }
             ImGui::EndMenu();
         }
+        drawPythonMenuExtension(app, ui, "Render");
         ImGui::EndMenu();
     }
     if(ImGui::BeginMenu("Cache")){
         if(ImGui::MenuItem("Clear cached buffers"))app.clearCaches();
         if(ImGui::MenuItem("Cache playback range",nullptr,app.precaching()))app.setPrecache(!app.precaching());
+        drawPythonMenuExtension(app, ui, "Cache");
         ImGui::EndMenu();
     }
     if (ImGui::BeginMenu("Help")) {
@@ -613,6 +648,12 @@ void drawMenuBar(App& app, UiState& ui) {
         }
         if (ImGui::IsItemHovered()) ImGui::SetTooltip("Asks GitHub whether there is a newer Welder than %s", update::installedVersion());
         if (ImGui::MenuItem("About Welder")) ui.showAbout = true;
+        drawPythonMenuExtension(app, ui, "Help");
+        ImGui::EndMenu();
+    }
+    for (const auto& menu : ScriptRunner::menus()) {
+        if (ScriptRunner::isBuiltInMenu(menu.label) || !ImGui::BeginMenu(menu.label.c_str())) continue;
+        drawPythonMenuItems(app, ui, menu);
         ImGui::EndMenu();
     }
     // Title / status on the right.

@@ -1,5 +1,6 @@
 #include "ScriptRunner.h"
 
+#include <algorithm>
 #include <chrono>
 #include <condition_variable>
 #include <deque>
@@ -28,6 +29,77 @@ namespace fs = std::filesystem;
 using Clock = std::chrono::steady_clock;
 
 namespace {
+
+using MenuItem = ScriptRunner::MenuItem;
+
+std::vector<MenuItem>& menuTree() {
+    static std::vector<MenuItem> items;
+    return items;
+}
+
+void removeStartupItems(std::vector<MenuItem>& items) {
+    for (auto& item : items) removeStartupItems(item.children);
+    std::erase_if(items, [](const MenuItem& item) { return item.fromStartup && item.children.empty(); });
+}
+
+json menuRequest(const json& p, bool fromStartup) {
+    const auto path = p.at("path").get<std::vector<std::string>>();
+    const std::string action = p.value("action", "");
+    const bool create = action == "menu" || action == "command";
+    if (!create && action != "find" && action != "remove")
+        throw ScriptError("ValueError", "Unknown menu action.");
+    if (path.empty() || path.size() > 32)
+        throw ScriptError("ValueError", "Provide a menu path with 1 to 32 names.");
+    for (const auto& label : path) {
+        if (label.find_first_not_of(" ") == std::string::npos ||
+            label.find_first_of("/\r\n\t") != std::string::npos ||
+            label.find('\0') != std::string::npos || label.find("##") != std::string::npos)
+            throw ScriptError("ValueError", "Menu names must be non-empty, printable labels.");
+    }
+
+    const bool builtIn = ScriptRunner::isBuiltInMenu(path.front());
+    if (builtIn && path.size() == 1) {
+        if (action == "menu" || action == "find") return "menu";
+        throw ScriptError("ValueError", "Built-in menus cannot be replaced or removed.");
+    }
+
+    std::string code;
+    if (action == "command") {
+        code = p.value("code", "");
+        if (path.size() < 2 || code.find_first_not_of(" \t\r\n") == std::string::npos)
+            throw ScriptError("ValueError", "A menu command needs a label and Python source.");
+    }
+
+    auto* items = &menuTree();
+    for (size_t i = 0; i < path.size(); ++i) {
+        const bool last = i + 1 == path.size();
+        const bool command = last && action == "command";
+        auto item = std::find_if(items->begin(), items->end(), [&](const MenuItem& x) { return x.label == path[i]; });
+        if (item == items->end()) {
+            if (!create) return action == "remove" ? json(false) : json(nullptr);
+            items->push_back({path[i], command ? code : "", {}, fromStartup});
+            item = std::prev(items->end());
+        } else if ((create || !last) && item->code.empty() == command) {
+            if (!create) return action == "remove" ? json(false) : json(nullptr);
+            throw ScriptError("ValueError", "A menu and a command cannot share the name " + path[i]);
+        }
+        if (last) {
+            if (action == "remove") {
+                items->erase(item);
+                return true;
+            }
+            if (command) {
+                item->code = std::move(code);
+                item->fromStartup = fromStartup;
+            } else if (action == "menu" && !fromStartup) {
+                item->fromStartup = false;
+            }
+            return item->code.empty() ? "menu" : "command";
+        }
+        items = &item->children;
+    }
+    return nullptr;
+}
 
 // A script runner's host: the editor (EditorHost.h), plus the callbacks runner's watches
 // (welder.on) and the events they found.
@@ -138,6 +210,10 @@ public:
     }
 
     json editorCall(const std::string& m, const json& p) override {
+        if (m == "editor.menu") return menuRequest(p, session);
+        if (m == "editor.add_menu_command")
+            return menuRequest({{"action", "command"}, {"path", {p.value("menu", ""), p.value("label", "")}},
+                                {"code", p.value("code", "")}}, session);
         if (m == "editor.watch") {
             static const std::set<std::string> known = {"comp_opened", "comp_saved", "knob_changed", "node_created",
                                                         "node_deleted", "frame_changed", "selection_changed"};
@@ -338,6 +414,7 @@ struct ScriptRunner::Impl {
         // one undo step for the whole run (the callbacks runner: for its last callback)
         closeStep(app);
         host.resetEngine();
+        if (session && why.empty() && code != 0) removeStartupItems(menuTree());
         host.watches.clear();
         host.events.clear();
         delivered.reset();
@@ -622,6 +699,7 @@ void ScriptRunner::runStartup(App& app) {
 bool ScriptRunner::restart(App& app, const std::string& path) {
     d_->startupDone = true;
     shutdown(app);
+    removeStartupItems(menuTree());
     const std::string p = path.empty() ? initScript().string() : path;
     std::error_code ec;
     if (!fs::exists(p, ec)) {
@@ -629,6 +707,13 @@ bool ScriptRunner::restart(App& app, const std::string& path) {
         return false;
     }
     return runFile(app, p);
+}
+
+const std::vector<ScriptRunner::MenuItem>& ScriptRunner::menus() { return menuTree(); }
+
+bool ScriptRunner::isBuiltInMenu(const std::string& title) {
+    static const std::set<std::string> names = {"File", "Edit", "Workspace", "Viewer", "Render", "Cache", "Help"};
+    return names.count(title) != 0;
 }
 
 std::string ScriptRunner::initPath() { return initScript().string(); }

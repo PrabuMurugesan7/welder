@@ -275,7 +275,7 @@ inline json defaults() {
          {"object_speed", 1.0},
          {"camera_speed", 1.0},
          {"ask_match_project", true},
-         {"unc_paths", true},
+         {"unc_paths", false},
          {"roto_show_points", 0},
          {"mcp_enabled", false},
          {"mcp_port", 9471},
