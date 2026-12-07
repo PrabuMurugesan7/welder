@@ -53,7 +53,8 @@ else:
     elif ext.startswith(".usd"):
         bpy.ops.wm.usd_import(filepath=src, set_frame_range=True)
     elif ext == ".fbx":
-        bpy.ops.import_scene.fbx(filepath=src, anim_offset=0)  # FBX time t is frame t x fps (the importer's default shifts it by 1)
+        importer = bpy.ops.wm.fbx_import if "fbx_import" in dir(bpy.ops.wm) else bpy.ops.import_scene.fbx
+        importer(filepath=src, anim_offset=0)  # FBX time t is frame t x fps (the importer's default shifts it by 1)
 sc = bpy.context.scene
 def where(name, f):
     o = next((o for o in sc.objects if o.name.startswith(name)), None)

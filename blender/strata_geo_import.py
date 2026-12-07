@@ -53,7 +53,9 @@ def load():
         call_op(bpy.ops.wm.usd_import, filepath=src, set_frame_range=True, import_cameras=True, import_lights=True,
                 import_meshes=True, import_materials=False, import_curves=True)
     elif ext == ".fbx":  # FBX time t is frame t x fps (the importer's default shifts animation a frame later)
-        call_op(bpy.ops.import_scene.fbx, filepath=src, anim_offset=0)
+        # Blender 5.2's legacy add-on can fail on lights with cast_shadow.
+        importer = bpy.ops.wm.fbx_import if "fbx_import" in dir(bpy.ops.wm) else bpy.ops.import_scene.fbx
+        call_op(importer, filepath=src, anim_offset=0)
     elif ext in (".glb", ".gltf"):
         bpy.ops.import_scene.gltf(filepath=src)
     else:
