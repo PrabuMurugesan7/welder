@@ -1188,6 +1188,13 @@ int main(int argc, char** argv) {
         CHECK_NEAR(ev("frame * 2", 5), 10, 1e-12);
         CHECK_NEAR(ev("t + x", 3), 6, 1e-12);
         CHECK_NEAR(ev("[frame] + 1", 4), 5, 1e-12);
+        CHECK_NEAR(ev("[expr {pow2([frame] - 1) + logb(4)}]", 4), 12, 1e-12);
+        CHECK_NEAR(ev("[if {$frame < 3} then {expr {10}} elseif {$frame == 4} {expr {20}} else {expr {Missing.size}}]", 4),
+                   20, 1e-12);
+        CHECK_NEAR(ev("equal(4, 3, 4) + inrange(7, 1, 3, 6, 7) + lerp(0, 10, 2, 20, 1)"), 17, 1e-12);
+        CHECK_NEAR(ev("frame() + x() + true() + false() + cos(pi())", 4), 8, 1e-12);
+        CHECK(!expr::check("[if {1} {expr {2}} else {set x 3}]").empty());
+        CHECK(!expr::check("[expr {1 + [exec x]}]").empty());
         CHECK_NEAR(ev("frame > 3 ? 10 : 20", 4), 10, 1e-12);
         CHECK_NEAR(ev("frame > 3 && frame < 5 || 0", 4), 1, 1e-12);
         CHECK_NEAR(ev("sin(pi / 2) + cos(0) + abs(-2) + floor(1.7) + ceil(1.2)"), 7, 1e-12);

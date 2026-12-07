@@ -11,7 +11,7 @@ What it does
     their user knobs), gizmos (from .gizmo files on the gizmo path), backdrops,
     sticky notes, knob values including animation curves ({curve x1 0 x10 1})
     and expressions (the classic expression language; node and knob names are
-    rewritten to the Welder ones; TCL beyond [frame] / [value] is reported).
+    rewritten to the Welder ones; unsupported TCL commands are reported).
   * Maps each .nk node class to the matching Welder node and knob names to
     Welder params. OFX nodes (OFX<plugin.id>_v<major>) become Welder OFX nodes
     with their knobs passed through as plugin parameter values.
@@ -346,7 +346,8 @@ def compact(v):
 # Expressions
 # ----------------------------------------------------------------------------
 
-TCL_OK = re.compile(r"\[\s*(frame|value\s+[\w.]+)\s*\]")
+TCL_COMMAND = re.compile(r"\[\s*([A-Za-z_]\w*)\b")
+TCL_NUMERIC = frozenset(("frame", "value", "expr", "if"))
 
 
 def expr_text(word):
@@ -357,8 +358,18 @@ def expr_text(word):
         t = t[1:-1].strip()
     if not t:
         return None
-    rest = TCL_OK.sub("", t)
-    if "[" in rest or "]" in rest:
+    depth = 0
+    for match in re.finditer(r"[\[\]]", t):
+        if match.group() == "[":
+            command = TCL_COMMAND.match(t, match.start())
+            if command is None or command.group(1) not in TCL_NUMERIC:
+                return None
+            depth += 1
+        else:
+            depth -= 1
+            if depth < 0:
+                return None
+    if depth:
         return None
     return t
 
@@ -1790,7 +1801,7 @@ class Translator:
             if comp is not None and len(rest) == 1 and self.is_vector(n, rest[0]):
                 rest.append(str(comp))  # a per-component link reads the same component
             return ".".join([n] + rest)
-        return re.sub(r"(?<![\w.$])[A-Za-z_]\w*(?:\.\w+)+", sub, text)
+        return re.sub(r"(?<![\w.])[A-Za-z_]\w*(?:\.\w+)+", sub, text)
 
     def resolve_expressions(self):
         for params, key, scope, ncomp in self.pending_exprs:

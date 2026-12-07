@@ -151,7 +151,8 @@ void drawScriptEditor(App& app, UiState& ui) {
     EditorState& s = ed();
     if(s.wasRunning && !r.running() && r.lastExitCode()==0 && app.preferences.value("script_clear_success",false)){s.code.clear();s.dirty=true;}
     s.wasRunning=r.running();
-    ImGui::SetNextWindowSize(ImVec2(ImGui::GetFontSize() * 46, ImGui::GetFontSize() * 34), ImGuiCond_FirstUseEver);
+    if (ui.maximized.empty())
+        ImGui::SetNextWindowSize(ImVec2(ImGui::GetFontSize() * 46, ImGui::GetFontSize() * 34), ImGuiCond_FirstUseEver);
     bool open = true;
     if (!ImGui::Begin(ui.win("Script Editor").c_str(), &open)) {
         ImGui::End();
@@ -225,20 +226,9 @@ void drawScriptEditor(App& app, UiState& ui) {
         ImGui::TextDisabled(cb.watchCount() ? "| callbacks on (%d)" : "| init.py running", cb.watchCount());
         if (ImGui::IsItemHovered()) ImGui::SetTooltip("init.py is connected: its welder.on() handlers run as events happen (Scripts menu: stop or restart)");
     }
-    // ---- the code, then the output
-    const float avail = ImGui::GetContentRegionAvail().y;
-    const float codeH = std::max(ImGui::GetTextLineHeight() * 4, avail * 0.58f);
-    ImGui::PushFont(preferenceFont(app.preferences.value("script_font",std::string("Courier New"))),uiFontPixels(app.preferences.value("script_font_size",10.f),theme().uiScale));
-    if (ImGui::InputTextMultiline("##code", s.code.data(), s.code.capacity() + 1, ImVec2(-1, codeH),
-                                  ImGuiInputTextFlags_AllowTabInput | ImGuiInputTextFlags_CallbackResize, resizeCb, &s.code))
-        s.dirty = true;
-    ImGui::PopFont();
-    if (ImGui::IsItemDeactivated()) saveScratch();
-    const bool codeFocused = ImGui::IsItemActive();
-    if (codeFocused && !running && ImGui::GetIO().KeyCtrl &&
-        (ImGui::IsKeyPressed(ImGuiKey_Enter) || ImGui::IsKeyPressed(ImGuiKey_KeypadEnter)))
-        runBuffer(app, codeId);
-    ImGui::BeginChild("##out", ImVec2(-1, -1), ImGuiChildFlags_Borders, ImGuiWindowFlags_HorizontalScrollbar);
+    const float availableHeight = ImGui::GetContentRegionAvail().y - ImGui::GetStyle().ItemSpacing.y;
+    const float outputHeight = std::max(1.0f, availableHeight * 0.42f);
+    ImGui::BeginChild("##out", ImVec2(-1, outputHeight), ImGuiChildFlags_Borders, ImGuiWindowFlags_HorizontalScrollbar);
     const std::string& out = r.output();
     // tracebacks and Welder's own failure notes in red
     size_t pos = 0;
@@ -265,6 +255,26 @@ void drawScriptEditor(App& app, UiState& ui) {
     }
     s.follow = ImGui::GetScrollY() >= ImGui::GetScrollMaxY() - 5;
     ImGui::EndChild();
+
+    const ImGuiID runShortcutId = ImGui::GetID("##runShortcut");
+    bool runRequested = false;
+    if (ImGui::GetActiveID() == codeId && ImGui::GetIO().KeyCtrl) {
+        for (ImGuiKey key : {ImGuiKey_Enter, ImGuiKey_KeypadEnter}) {
+            if (ImGui::IsKeyPressed(key, ImGuiInputFlags_None, codeId)) {
+                // Consume Ctrl+Enter before the multiline widget uses it to finish editing.
+                ImGui::SetKeyOwner(key, runShortcutId, ImGuiInputFlags_LockUntilRelease);
+                runRequested = true;
+            }
+        }
+    }
+    const float codeHeight = std::max(1.0f, ImGui::GetContentRegionAvail().y);
+    ImGui::PushFont(preferenceFont(app.preferences.value("script_font",std::string("Courier New"))),uiFontPixels(app.preferences.value("script_font_size",10.f),theme().uiScale));
+    if (ImGui::InputTextMultiline("##code", s.code.data(), s.code.capacity() + 1, ImVec2(-1, codeHeight),
+                                  ImGuiInputTextFlags_AllowTabInput | ImGuiInputTextFlags_CallbackResize, resizeCb, &s.code))
+        s.dirty = true;
+    ImGui::PopFont();
+    if (ImGui::IsItemDeactivated()) saveScratch();
+    if (runRequested && !r.running()) runBuffer(app, codeId);
     ImGui::End();
     if (!open) ui.showScriptEditor = false;
 }
@@ -413,17 +423,20 @@ void editPythonButtons(App& app, Node* n) {
 void drawScriptsMenu(App& app, UiState& ui) {
     if (!ImGui::BeginMenu("Scripts")) return;
     ScriptRunner& r = ScriptRunner::instance();
-    if (ImGui::MenuItem("Script Editor", nullptr, ui.showScriptEditor)) ui.showScriptEditor = !ui.showScriptEditor;
+    if (ImGui::MenuItem("Script Editor", nullptr, ui.showScriptEditor)) {
+        if (ui.showScriptEditor) ui.showScriptEditor = false;
+        else ui.openScriptEditor();
+    }
     if (ImGui::MenuItem("Run Script File...", nullptr, false, !r.running()))
         openFileDialog(ui, "Run a Python script", false, {".py"}, [&app, &ui](const std::string& p) {
-            ui.showScriptEditor = true;  // (its output)
+            ui.openScriptEditor();  // (its output)
             ScriptRunner::instance().runFile(app, p);
         }, ScriptRunner::scriptDirs().front());
     if (ImGui::MenuItem("Stop Script", nullptr, false, r.running())) r.stop();
     ImGui::Separator();
     ScriptRunner& cb = ScriptRunner::callbacks();
     if (ImGui::MenuItem(cb.running() ? "Restart Callbacks (init.py)" : "Start Callbacks (init.py)")) {
-        ui.showScriptEditor = true;  // (its output)
+        ui.openScriptEditor();  // (its output)
         cb.restart(app);
     }
     if (ImGui::IsItemHovered())
@@ -438,7 +451,7 @@ void drawScriptsMenu(App& app, UiState& ui) {
         else s.code = kInitExample;
         s.file = ScriptRunner::initPath();
         s.dirty = true;
-        ui.showScriptEditor = true;
+        ui.openScriptEditor();
     }
     // the .py files in the scripts folders, a submenu per subfolder
     bool any = false;
@@ -463,7 +476,7 @@ void drawScriptsMenu(App& app, UiState& ui) {
         for (auto& f : files) {
             if (!any) any = true;
             if (ImGui::MenuItem((f.stem().string() + "##" + f.string()).c_str(), nullptr, false, !r.running())) {
-                ui.showScriptEditor = true;
+                ui.openScriptEditor();
                 r.runFile(app, f.string());
             }
             if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", f.string().c_str());

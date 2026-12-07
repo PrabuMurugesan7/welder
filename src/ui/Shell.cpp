@@ -462,10 +462,7 @@ void drawMenuBar(App& app, UiState& ui) {
         if (!ui.maximized.empty() && ImGui::MenuItem("Restore Panels", "Space")) ui.maximized.clear();
         ImGui::Separator();
         // bring a panel to the front (a tab hidden behind others, or a floating one)
-        if (ImGui::MenuItem("Script Editor")) {
-            ui.showScriptEditor = true;
-            ImGui::SetWindowFocus("Script Editor");
-        }
+        if (ImGui::MenuItem("Script Editor")) ui.openScriptEditor();
         if (ImGui::MenuItem("Messages", nullptr, gMessagesVisible && !ui.closedPanels.count("Messages"))) {
             gMessagesVisible = !gMessagesVisible || ui.closedPanels.count("Messages");
             ui.closedPanels.erase("Messages");
@@ -835,7 +832,7 @@ void drawToolbar(App& app, UiState& ui) {
                 if(app.selection.empty())ImGui::TextDisabled("Select an image node");
                 for(const auto& name:app.selection){const auto info=app.nodeInfo(name);ImGui::Text("%s",name.c_str());ImGui::Text("%d x %d",info.format.width,info.format.height);for(const auto& ch:info.channels)ImGui::TextUnformatted(ch.c_str());}
             } else if(cat=="Tools") {
-                if(ImGui::MenuItem("Script Editor"))ui.showScriptEditor=true;
+                if (ImGui::MenuItem("Script Editor")) ui.openScriptEditor();
                 if(ImGui::MenuItem("Preferences"))ui.showPrefs=true;
             } else if(cat=="Toolsets") {
                 for(const char* type:{"Group","Backdrop","NoOp"})if(ImGui::MenuItem(type))createNode(app,ui,type);
@@ -1414,7 +1411,6 @@ void drawDialogs(App& app, UiState& ui) {
     drawMatchProject(app, ui);
     drawMetadata(app, ui);
     drawPerformance(app, ui);
-    drawScriptEditor(app, ui);
     drawPreferences(app, ui);
     drawUpdateDialog(app, ui);
     if (!ui.lastCrash.empty() && !ImGui::IsPopupOpen("Welder closed unexpectedly")) ImGui::OpenPopup("Welder closed unexpectedly");

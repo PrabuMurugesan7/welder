@@ -545,7 +545,12 @@ struct UiState {
     std::string lastCrash;     // the report the previous run left when it crashed (shown once)
     bool showPerf = false;     // Viewer > Performance
     bool showMetadata = false; // Viewer > Metadata: the viewed frame's metadata (#99)
-    bool showScriptEditor = false;  // Scripts > Script Editor (ScriptEditor.cpp)
+    bool showScriptEditor = false;
+    void openScriptEditor() {
+        showScriptEditor = true;
+        if (maximized != "Script Editor") maximized.clear();
+        focusPanel = win("Script Editor");
+    }
     float frameMs[240] = {};   // the UI's work per frame, the last 240 frames (a ring)
     int frameIdx = 0;
     double frameStamp[240] = {};  // when each was drawn (s)
