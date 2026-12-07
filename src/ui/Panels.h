@@ -65,6 +65,8 @@ struct ViewerState {
     uint64_t shownSerial = 0;
     ViewResult res;
     bool dirtyTexture = false;
+    std::string cryptoPreviewNode;  // viewer-only preview, armed from the node's panel
+    std::string cryptoLayer, cryptoMatteList, cryptoBuiltWith;
     std::string layer = "rgba";
     std::vector<std::string> layers = {"rgba"};
     int resolutionDivisor = 0;  // 0 uses the existing zoom-based render scale

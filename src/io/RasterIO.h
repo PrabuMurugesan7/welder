@@ -36,8 +36,8 @@ struct FileTimecode {
 };
 FileTimecode dpxTimecode(const std::string& path);
 // SMPTE BCD (0xHHMMSSFF, as DPX stores it) <-> "HH:MM:SS:FF". 0xffffffff / bad digits: "".
-std::string timecodeFromBcd(uint32_t bcd);
-uint32_t timecodeToBcd(const std::string& timecode);  // 0xffffffff when it doesn't parse
+std::string timecodeFromBcd(uint32_t bcd, double fps = 0);
+uint32_t timecodeToBcd(const std::string& timecode, double fps = 0);  // 0xffffffff when it doesn't parse
 
 // Cineon (.cin, Kodak 4.5): the film-scan format DPX grew out of. Reads 8 / 10 / 12 / 16-bit, RGB or
 // one channel, 10-bit filled into 32-bit words (packing 5) or tightly packed, either byte order;

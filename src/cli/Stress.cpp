@@ -98,7 +98,7 @@ static void usage() {
         "  --plates seq.####.exr  use your own plates instead (their layers are used as found)\n"
         "  --minutes 0          keep driving it for this long (0: one pass)\n"
         "  --viewer-renders 60  random viewer renders per pass\n"
-        "  --dir <folder>       where plates, renders and the report go (default: a temp folder)\n"
+        "  --dir <folder>       create a separate run folder here (default: your temp folder)\n"
         "  --keep               keep the generated plates and renders\n"
         "  --seed 1  -t threads  --cache-mb N\n");
 }
@@ -108,7 +108,7 @@ static double secsSince(std::chrono::steady_clock::time_point t0) {
 }
 
 static std::string framePath(const std::string& pattern, int f) {
-    const auto at = pattern.find("####");
+    const auto at = pattern.rfind("####");
     if (at == std::string::npos) return pattern;
     char buf[16];
     std::snprintf(buf, sizeof buf, "%04d", f);
@@ -233,9 +233,14 @@ int run(int argc, char** argv, int start) {
         else { usage(); return 2; }
     }
     if (o.width < 16 || o.height < 16 || o.frames < 1 || o.layers < 0 || o.depth < 1) { usage(); return 2; }
-    const bool madeDir = o.dir.empty();
-    fs::path dir = madeDir ? fs::temp_directory_path() / ("welder-stress-" + std::to_string(o.seed)) : fs::path(o.dir);
-    fs::create_directories(dir);
+    const fs::path parent = o.dir.empty() ? fs::temp_directory_path() : fs::absolute(o.dir);
+    fs::create_directories(parent);
+    const std::string prefix = "welder-stress-" + std::to_string(o.seed) + "-";
+    fs::path dir;
+    for (unsigned run = 1; ; ++run) {
+        dir = parent / (prefix + std::to_string(run));
+        if (fs::create_directory(dir)) break;
+    }
     std::ostringstream report;
     auto say = [&](const char* fmt, auto... args) {
         char buf[1024];
@@ -252,7 +257,7 @@ int run(int argc, char** argv, int start) {
 
     // ---- plates
     std::vector<std::string> aovs;
-    std::string plates = o.plates;
+    std::string plates = o.plates.empty() ? "" : fs::absolute(o.plates).string();
     int first = 1001, last = 1001 + o.frames - 1;
     const auto memStart = memory();
     if (plates.empty()) {
@@ -286,7 +291,10 @@ int run(int argc, char** argv, int start) {
 
     // ---- comp
     const std::string outPattern = (dir / "renders" / "stress_out.####.exr").string();
-    json j = buildComp(o, plates, aovs, first, last, outPattern);
+    // Frame tokens belong to the file name. Keep the run's parent path out of generated knob
+    // values so that '#' in a workstation's temporary directory stays literal.
+    const std::string compPlates = o.plates.empty() ? fs::path(plates).lexically_relative(dir).generic_string() : plates;
+    json j = buildComp(o, compPlates, aovs, first, last, fs::path(outPattern).lexically_relative(dir).generic_string());
     {
         std::ofstream f(dir / "stress.weld");
         f << j.dump(2);
@@ -461,8 +469,12 @@ int run(int argc, char** argv, int start) {
     std::printf("report: %s\n", (dir / "stress-report.txt").string().c_str());
     if (!o.keep && o.plates.empty()) {
         std::error_code ec;
-        fs::remove_all(dir / "plates", ec);
-        fs::remove_all(dir / "renders", ec);
+        for (int f = first; f <= last; ++f) {
+            fs::remove(framePath(plates, f), ec);
+            fs::remove(framePath(outPattern, f), ec);
+        }
+        fs::remove(dir / "plates", ec);
+        fs::remove(dir / "renders", ec);
     }
     return failures ? 1 : 0;
 }

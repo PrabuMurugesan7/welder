@@ -191,12 +191,24 @@ struct Form {
         ImGui::SetNextItemWidth(std::min(width, std::max(50.f, ImGui::GetContentRegionAvail().x)));
         const std::string value = d[key].get<std::string>();
         if (kit::beginComboFlat("##value", value.c_str())) {
-            for (const char *item : items) {
-                const std::string k = key;
-                const bool transform = k == "working_space" || k == "viewer_transform" || k == "integer_transform";
+            const std::string k = key;
+            const bool transform = k == "working_space" || k == "viewer_transform" || k == "integer_transform";
+            const bool ocio = transform && color::haveOCIO() && d.value("color_mode", std::string()) == "OCIO";
+            std::vector<std::string> choices(items.begin(), items.end());
+            if (ocio) {
+                const std::string path = d.value("ocio_config", std::string());
+                const std::string config = path.empty() ? color::kDefaultConfig : path;
+                if (k == "viewer_transform")
+                    choices = color::views(config, color::defaultDisplay(config));
+                else {
+                    choices.clear();
+                    for (const auto& space : color::spaces(config)) choices.push_back(space.name);
+                }
+            }
+            for (const auto& item : choices) {
                 const bool usable = !(k == "color_mode" && std::string(item) == "OCIO" && !color::haveOCIO()) &&
-                                    (!transform || !color::canonical(d.value("ocio_config", std::string()), item).empty());
-                if (ImGui::Selectable(item, value == item, usable ? 0 : ImGuiSelectableFlags_Disabled)) {
+                                    (!transform || ocio || !color::canonical(d.value("ocio_config", std::string()), item).empty());
+                if (ImGui::Selectable(item.c_str(), value == item, usable ? 0 : ImGuiSelectableFlags_Disabled)) {
                     d[key] = item;
                     if (std::string(key) == "scale_mode" && std::string(item) == "manual" && d["ui_scale"].get<double>() <= 0)
                         d["ui_scale"] = 1.0;
@@ -420,7 +432,8 @@ void page(Form &f, const std::string &p) {
         }
         ImGui::SameLine(0, 5);
         if (ImGui::Button("Reload Config")) {
-            const std::string error = color::configError(d["ocio_config"]);
+            const std::string error = color::reloadConfig(d["ocio_config"]);
+            if (error.empty()) f.app.clearCaches();
             f.app.message(error.empty() ? "OCIO configuration validated" : error);
         }
         ImGui::EndDisabled();

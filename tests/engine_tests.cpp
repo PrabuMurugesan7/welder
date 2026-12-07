@@ -263,7 +263,7 @@ int main(int argc, char** argv) {
     test("LearnFix: training frames, jobs and errors", [] {
         json j = {{"strata", 1}, {"format", {{"width", 8}, {"height", 8}}}, {"frame_range", {1001, 1100}},
                   {"nodes", json::array({{{"name", "Plate"}, {"type", "Constant"}, {"params", {{"color", {0.2, 0.3, 0.4, 1}}, {"format", {8, 8}}}}},
-                                         {{"name", "Paint"}, {"type", "Grade"}, {"inputs", {"Plate"}}}, 
+                                         {{"name", "Paint"}, {"type", "Grade"}, {"inputs", {"Plate"}}},
                                          {{"name", "LF"}, {"type", "LearnFix"}, {"inputs", {"Plate", "Paint"}}}})}};
         auto c = Comp::fromJson(j, std::filesystem::temp_directory_path());
         auto* lf = dynamic_cast<mlnodes::MLNode*>(c->find("LF"));
@@ -317,6 +317,8 @@ int main(int argc, char** argv) {
         // add: the image plus albedo x light
         c = make({{"output", "add"}, {"light1_position", {0, 0, 2}}, {"light1_intensity", 4}, {"light1_specular", 0}});
         CHECK_NEAR(px(render(*c, "L"), 0, 0, "R"), 0.5 + 0.5 * 1.0, 1e-4);
+        c->find("L")->params.data["mix"] = 0.5;
+        CHECK_NEAR(px(render(*c, "L"), 0, 0, "R"), 0.75, 1e-4);
         // a directional light from behind the surface lights nothing
         c = make({{"output", "light only"}, {"light1_type", "directional"}, {"light1_direction", {0, 0, 1}}});
         CHECK_NEAR(px(render(*c, "L"), 1, 0, "R"), 0.0, 1e-6);
@@ -396,6 +398,44 @@ int main(int argc, char** argv) {
         // make local: no longer follows the file
         refs::makeLocal(offline->find("Warm"));
         CHECK(offline->find("Warm")->params.str("ref_file").empty());
+
+        // Simultaneous publishes must return different, complete versions with each writer's values.
+        std::promise<void> start;
+        auto ready = start.get_future().share();
+        std::vector<std::future<std::string>> jobs;
+        for (int i = 0; i < 4; ++i) {
+            jobs.push_back(std::async(std::launch::async, [comp = shot(1, 10 + i), ready]() {
+                ready.wait();
+                std::string published;
+                refs::publish(*comp, comp->find("Warm"), &published, nullptr, nullptr);
+                return published;
+            }));
+        }
+        start.set_value();
+        std::set<std::string> files;
+        for (int i = 0; i < 4; ++i) {
+            const auto published = jobs[i].get();
+            CHECK(!published.empty() && files.insert(published).second);
+            if (!published.empty()) {
+                std::ifstream input(published);
+                CHECK(json::parse(input).at("strata_nodes")[0].at("params").at("strength") == 10 + i);
+            }
+        }
+        CHECK((refs::versionsOnDisk(pattern) == std::vector<int>{1, 2, 3, 4, 5, 6}));
+
+        Comp nested;
+        Node* outer = nested.addNode("Group", "Outer", {{"ref_file", (dir / "Outer_v##.sgizmo").string()}});
+        Node* inner = nested.addNode("Group", "Inner", {{"ref_file", (dir / "Inner_v##.sgizmo").string()}});
+        inner->group = outer->name;
+        CHECK(refs::publish(nested, inner, nullptr, nullptr, nullptr));
+        CHECK(refs::publish(nested, outer, nullptr, nullptr, nullptr));
+        { std::ofstream file(dir / "nested.weld"); file << nested.toJson(); }
+        nested.addNode("Grade", "NewGrade")->group = inner->name;
+        CHECK(refs::publish(nested, inner, nullptr, nullptr, nullptr));
+        auto reopened = Comp::loadFile(dir / "nested.weld");
+        CHECK(reopened->find("Inner") && reopened->find("Inner")->params.num("ref_loaded", 0) == 2);
+        CHECK(reopened->find("NewGrade") && reopened->find("NewGrade")->group == "Inner");
+        CHECK(reopened->warnings.empty());
         fs::remove_all(dir);
     });
     test("update check and bug reports use this build's repository (WELDER_GITHUB_REPO)", [] {
@@ -404,6 +444,12 @@ int main(int argc, char** argv) {
         CHECK(std::string(update::kReleasesApi) == "https://api.github.com/repos/" + repo + "/releases?per_page=10");
         CHECK(std::string(update::kReleasesPage) == "https://github.com/" + repo + "/releases");
         CHECK(std::string(update::kNewIssuePage) == "https://github.com/" + repo + "/issues/new/choose");
+        std::vector<update::Release> found;
+        CHECK(update::parseReleases(R"([{"tag_name":"pfx/0.2.6/build-001"},{"tag_name":"pfx/0.2.6/build-002"}])", found));
+        CHECK(found.size() == 2);
+        CHECK(update::newestAfter(found, "pfx/0.2.6/build-001").version == "pfx/0.2.6/build-002");
+        CHECK(update::newestAfter(found, "pfx/0.2.6/build-002").version.empty());
+        CHECK(update::compareVersions("pfx/0.2.6/build-100", "pfx/0.2.7/build-001") < 0);
     });
 #ifndef _WIN32
     test("update check: the checker fetches the list with curl (issue #85)", [] {
@@ -510,7 +556,14 @@ int main(int argc, char** argv) {
     test("Timecode: BCD helpers, DPX header round trip, Read -> Write keeps it (R1)", [] {
         CHECK(raster::timecodeToBcd("01:02:03:04") == 0x01020304u);
         CHECK(raster::timecodeFromBcd(0x01020304u) == "01:02:03:04");
-        CHECK(raster::timecodeFromBcd(0x105980E9u) == "10:59:00:29");  // drop-frame / colour-frame / field flag bits ignored
+        CHECK(raster::timecodeFromBcd(0x105980E9u) == "10:59:00;29");  // drop-frame flag is preserved
+        CHECK(raster::timecodeToBcd("01:02:03;04") == 0x01020344u);
+        CHECK(raster::timecodeFromBcd(raster::timecodeToBcd("00:00:59;59", 59.94), 59.94) == "00:00:59;59");
+        CHECK(movie::addFrames("00:00:59;29", 1, 29.97) == "00:01:00;02");
+        CHECK(movie::addFrames("00:01:00;02", -1, 29.97) == "00:00:59;29");
+        CHECK(movie::addFrames("00:09:59;29", 1, 29.97) == "00:10:00;00");
+        CHECK(movie::addFrames("00:00:59;59", 1, 59.94) == "00:01:00;04");
+        CHECK(movie::addFrames("23:59:59;59", 1, 59.94) == "00:00:00;00");
         CHECK(raster::timecodeToBcd("nope") == 0xffffffffu);
         CHECK(raster::timecodeFromBcd(0xffffffffu).empty());
         CHECK(movie::addFrames("00:59:59:23", 1, 24) == "01:00:00:00");
@@ -546,6 +599,18 @@ int main(int argc, char** argv) {
         c->find("W2")->execute(e, 1001);  // a DPX read and written again keeps its timecode
         CHECK(raster::dpxTimecode(d + "/b.1001.dpx").timecode == "10:00:00:00");
         CHECK(raster::dpxTimecode(d + "/missing.dpx").timecode.empty());
+        j["nodes"][1]["params"] = {{"startcode", "00:00:59;59"}, {"fps", 60000.0 / 1001}};
+        j["nodes"][2]["params"]["file"] = d + "/drop.####.dpx";
+        j["nodes"][3]["params"]["file"] = d + "/drop.####.exr";
+        auto drop = Comp::fromJson(j, dir);
+        for (double f : {1001.0, 1002.0}) {
+            drop->find("W")->execute(e, f);
+            drop->find("WE")->execute(e, f);
+            const auto label = f == 1001 ? "00:00:59;59" : "00:01:00;04";
+            const auto stem = d + "/drop." + std::to_string(int(f));
+            CHECK(raster::dpxTimecode(stem + ".dpx").timecode == label);
+            CHECK(readExrHeader(stem + ".exr").attributes.value("timeCode", "") == label);
+        }
         if (movie::available()) {  // a movie's start timecode, and each frame's
             json m = json::parse(R"({
                 "format": {"width": 16, "height": 8}, "frame_range": [1, 3], "fps": 24,
@@ -562,6 +627,16 @@ int main(int argc, char** argv) {
             w->finishExecute(true);
             CHECK(movie::probe(d + "/m.mov").timecode == "01:00:10:00");
             CHECK(mc->find("R")->metadata(3).value("timecode", "") == "01:00:10:02");
+            m["fps"] = 30000.0 / 1001;
+            m["nodes"][1]["params"] = {{"startcode", "00:00:59;29"}, {"fps", 30000.0 / 1001}};
+            m["nodes"][2]["params"]["file"] = m["nodes"][3]["params"]["file"] = d + "/drop.mov";
+            auto dfMovie = Comp::fromJson(m, dir);
+            w = dfMovie->find("W");
+            w->beginExecute(e, 1, 3);
+            for (double f : {1.0, 2.0, 3.0}) w->execute(e, f);
+            w->finishExecute(true);
+            CHECK(movie::probe(d + "/drop.mov").timecode == "00:00:59;29");
+            CHECK(dfMovie->find("R")->metadata(2).value("timecode", "") == "00:01:00;02");
         }
     });
     test("OpenImageIO fallback: a Read opens formats Welder has no reader for (R1)", [] {
@@ -3348,6 +3423,42 @@ int main(int argc, char** argv) {
             float values[3]={.02f,.18f,.9f};forward->apply(values,1,3);back->apply(values,1,3);CHECK_NEAR(values[0],.02,1e-5);CHECK_NEAR(values[2],.9,1e-5);
         }
 #ifdef STRATA_HAVE_OCIO
+        // A relative show config and its LUT resolve from the comp, including when a
+        // config overrides a transfer space with the same name as one supplied by Welder.
+        {
+            namespace fs = std::filesystem;
+            const auto dir = fs::temp_directory_path() / "welder-custom-ocio-test";
+            const auto show = dir / "show color";
+            fs::create_directories(show);
+            std::ofstream(show / "config.ocio")
+                << "ocio_profile_version: 2\nsearch_path: .\nroles: {scene_linear: ShowLinear, default: ShowLinear}\n"
+                   "displays: {Monitor: [!<View> {name: Dailies, colorspace: Cineon}]}\n"
+                   "file_rules: [!<Rule> {name: Default, colorspace: ShowLinear}]\n"
+                   "colorspaces:\n  - !<ColorSpace> {name: ShowLinear, aliases: [lin_rec709], bitdepth: 32f}\n"
+                   "  - !<ColorSpace> {name: Cineon, bitdepth: 32f, from_scene_reference: !<FileTransform> {src: show.cube}}\n";
+            Comp shot;
+            shot.baseDir = dir;
+            shot.project.ocioConfig = "show color/config.ocio";
+            const auto config = color::configOf(&shot);
+            for (const float gain : {0.5f, 0.25f}) {
+                std::ofstream(show / "show.cube") << "LUT_1D_SIZE 2\n0 0 0\n" << gain << " " << gain << " " << gain << "\n";
+                CHECK(color::reloadConfig(config).empty());
+                color::matchProjectSpaces(shot);
+                CHECK(shot.project.workingSpace == "ShowLinear");
+                CHECK(color::defaultView(config, "Monitor") == "Dailies");
+                const auto t = color::convert(config, "lin_rec709", "Cineon", nullptr);
+                CHECK(t != nullptr);
+                if (t) {
+                    float rgb[] = {0.8f, 0.4f, 0.2f};
+                    t->apply(rgb, 1, 3);
+                    CHECK_NEAR(rgb[0], 0.8f * gain, 1e-5);
+                }
+            }
+            fs::remove(show / "show.cube");
+            fs::remove(show / "config.ocio");
+            fs::remove(show);
+            fs::remove(dir);
+        }
         // The ACES studio config has no "Cineon" or GammaN: DPX / Cineon Writes in an ACEScg comp
         // used to fail with "unknown colour space 'Cineon'". They're bridged through ACES2065-1.
         for(const std::string space:{"Cineon","Gamma2.2","rec709"}){
@@ -8441,6 +8552,80 @@ Connections:  {
         render(*nc, "N");
         double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
         std::printf("    1920x1080 perlin, 6 octaves: %.0f ms\n", ms);
+    });
+
+    test("Cryptomatte: custom layers, viewer-only preview and proxy IDs", [] {
+        const ChannelSet channels = {"R", "G", "B", "A", "ActorHitProxyMask00.R", "ActorHitProxyMask00.G",
+                                     "ActorHitProxyMask00.B", "ActorHitProxyMask00.A"};
+        CHECK(crypto::layerNames(channels) == std::vector<std::string>{"ActorHitProxyMask"});
+        CHECK(crypto::layerNames({"R", "G", "FinalImageWorldNormal.X"}).empty());
+        CHECK(crypto::layerNames({"beauty00.R", "beauty00.G", "beauty00.B", "beauty00.A"}).empty());
+        Image beauty(Box(0, 0, 2, 2), {"beauty00.R", "beauty00.G", "beauty00.B", "beauty00.A"});
+        for (int y = 0; y < 2; ++y) for (int x = 0; x < 2; ++x) {
+            beauty.px(x, y)[0] = x == 0 && y == 0 ? 2.f : 6.f;
+            beauty.px(x, y)[1] = 1;  // only the first (R, G) rank has coverage
+        }
+        CHECK_NEAR(downsample(beauty, 0.5)->at(0, 0, 0), 5.f, 1e-6);
+        const auto declared = crypto::declaredLayers(json{{"exr/cryptomatte/custom/name", "beauty"}});
+        CHECK(crypto::layerNames(beauty.channels, declared) == std::vector<std::string>{"beauty"});
+        CHECK_NEAR(downsample(beauty, 0.5, declared)->at(0, 0, 0), 6.f, 1e-6);
+        crypto::registerMetadata({{"cryptomatte/custom/name", "beauty"}});
+        CHECK(crypto::layerNames(beauty.channels).empty());
+        CHECK_NEAR(downsample(beauty, 0.5)->at(0, 0, 0), 5.f, 1e-6);
+        CHECK(crypto::hasRankedChannels(beauty.channels));
+        // Two plates use the same channels in the same engine. One declares IDs, the other stores colour.
+        const auto dir = std::filesystem::temp_directory_path() / "welder_crypto_scoped";
+        std::filesystem::create_directories(dir);
+        Format fmt;
+        fmt.width = fmt.height = 2;
+        ExrWriteOptions opts;
+        opts.type = ExrPixelType::Float;
+        const auto ordinary = (dir / "ordinary.exr").string(), custom = (dir / "custom.exr").string();
+        writeExr(ordinary, beauty, fmt, opts);
+        opts.attributes = {{"cryptomatte/custom/name", "beauty"}};
+        writeExr(custom, beauty, fmt, opts);
+        json graph = {{"format", {{"width", 2}, {"height", 2}}}, {"nodes", json::array()}};
+        for (const auto& name : {"Custom", "Ordinary", "Proxy"}) {
+            const std::string node = name;
+            json params = {{"file", node == "Custom" ? custom : ordinary}, {"raw", true}};
+            if (node == "Proxy") params["proxy"] = custom;
+            graph["nodes"].push_back({{"name", node}, {"type", "Read"}, {"params", params}});
+        }
+        auto comp = Comp::fromJson(graph, dir);
+        Engine engine;
+        engine.setScale(0.5);
+        for (const auto& name : {"Custom", "Ordinary", "Proxy"}) {
+            const auto im = engine.renderRegion(comp->find(name), 1, Box(0, 0, 1, 1));
+            CHECK_NEAR(im->at(0, 0, im->ch("beauty00.R")), std::string(name) == "Ordinary" ? 5.f : 6.f, 1e-6);
+            CHECK_NEAR(im->at(0, 0, im->ch("beauty00.G")), std::string(name) == "Ordinary" ? 1.f : 0.75f, 1e-6);
+        }
+        CHECK(!crypto::hasRankedChannels(rgbaChannels()));
+        Image src(Box(0, 0, 2, 2), channels);
+        const float a = crypto::idOf("A"), b = crypto::idOf("B");
+        for (int y = 0; y < 2; ++y)
+            for (int x = 0; x < 2; ++x) {
+                float* p = src.px(x, y);
+                p[0] = p[1] = p[2] = 0.5f;
+                p[3] = 1;
+                p[4] = x == 0 && y == 0 ? a : b;
+                p[5] = 1;
+            }
+        const auto original = src.data;
+        auto normal = crypto::previewImage(src, "ActorHitProxyMask", "");
+        auto selected = crypto::previewImage(src, "ActorHitProxyMask", "A");
+        CHECK(normal && selected && normal->channels == rgbaChannels());
+        CHECK(selected->at(0, 0, selected->ch("R")) > normal->at(0, 0, normal->ch("R")));
+        CHECK_NEAR(selected->at(1, 0, selected->ch("R")), normal->at(1, 0, normal->ch("R")), 1e-6);
+        CHECK(!crypto::previewImage(src, "missing", ""));
+        CHECK(src.data == original);  // display generation cannot change a matte or saved pixels
+        auto reduced = downsample(src, 0.5);
+        const auto layer = crypto::findLayer(reduced->channels, "ActorHitProxyMask");
+        const float* p = reduced->px(0, 0);
+        CHECK(crypto::bitsOf(p[layer.id[0]]) == crypto::bitsOf(b));
+        CHECK(crypto::bitsOf(p[layer.id[1]]) == crypto::bitsOf(a));
+        CHECK_NEAR(p[layer.cov[0]], 0.75f, 1e-6);
+        CHECK_NEAR(p[layer.cov[1]], 0.25f, 1e-6);
+        CHECK_NEAR(p[reduced->ch("R")], 0.5f, 1e-6);
     });
 
     test("CG: Cryptomatte, Defocus, ZDefocus, ScanlineRender motion blur and vectors, VectorBlur", [] {

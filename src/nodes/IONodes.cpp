@@ -341,12 +341,12 @@ public:
                 }
                 Format target = scaledFormat(fullFmt, scale);
                 auto r = std::make_shared<ExrFile>(*full);
-                r->image = resizeTo(*full->image, full->format, target);
+                r->image = resizeTo(*full->image, full->format, target, crypto::declaredLayers(full->attributes));
                 r->format = target;
                 return r;
             }
             auto r = std::make_shared<ExrFile>(*full);
-            r->image = downsample(*full->image, scale);
+            r->image = downsample(*full->image, scale, crypto::declaredLayers(full->attributes));
             r->format = scaledFormat(full->format, scale);
             return r;
         });
@@ -423,7 +423,11 @@ public:
             }
     }
     // A box / bilinear resize of a whole frame to another format.
-    static std::shared_ptr<Image> resizeTo(const Image& src, const Format& from, const Format& to) {
+    static std::shared_ptr<Image> resizeTo(const Image& src, const Format& from, const Format& to,
+                                           const std::vector<std::string>& declared) {
+        std::vector<crypto::Layer> layers;
+        for (const auto& name : crypto::layerNames(src.channels, declared)) layers.push_back(crypto::findLayer(src.channels, name));
+        std::vector<crypto::CoverageRanks> ranks(layers.size());
         auto out = std::make_shared<Image>(to.box(), src.channels);
         const double sx = (double)from.width / to.width, sy = (double)from.height / to.height;
         const int n = src.nch();
@@ -443,10 +447,12 @@ public:
                         if (w <= 0) continue;
                         const float* s = src.px(i, j);
                         for (int c = 0; c < n; ++c) o[c] += (float)(w * s[c]);
+                        for (size_t k = 0; k < layers.size(); ++k) ranks[k].add(s, layers[k], (float)w);
                         wsum += w;
                     }
                 if (wsum > 0)
                     for (int c = 0; c < n; ++c) o[c] = (float)(o[c] / wsum);
+                for (size_t k = 0; k < layers.size(); ++k) ranks[k].write(o, layers[k], wsum > 0 ? (float)(1 / wsum) : 0);
             }
         return out;
     }

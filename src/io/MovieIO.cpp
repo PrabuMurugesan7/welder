@@ -48,14 +48,26 @@ bool isMoviePath(const std::string& path) {
 
 std::string addFrames(const std::string& tc, long frames, double fps) {
     int hh, mm, ss, ff;
-    char c1, c2, c3;
-    if (std::sscanf(tc.c_str(), "%d%c%d%c%d%c%d", &hh, &c1, &mm, &c2, &ss, &c3, &ff) != 7) return "";
+    char separator, extra;
+    if (std::sscanf(tc.c_str(), "%d:%d:%d%c%d%c", &hh, &mm, &ss, &separator, &ff, &extra) != 5) return "";
     const long rate = std::max(1L, std::lround(fps > 0 ? fps : 24));
-    const long day = 24L * 3600 * rate;
-    long n = (((long)hh * 60 + mm) * 60 + ss) * rate + ff + frames;
-    n = ((n % day) + day) % day;
+    const bool drop = separator == ';' || separator == '.';
+    if ((separator != ':' && !drop) || hh < 0 || hh > 23 || mm < 0 || mm > 59 ||
+        ss < 0 || ss > 59 || ff < 0 || ff >= rate) return "";
+    if (drop && ((rate != 30 && rate != 60) || std::abs(fps - rate * 1000.0 / 1001) > 0.01)) return "";
+    const long skipped = drop ? rate / 15 : 0;
+    const long minutes = hh * 60 + mm;
+    if (ss == 0 && mm % 10 && ff < skipped) return "";
+    const long perTen = rate * 600 - 9 * skipped;
+    const long day = 144 * perTen;
+    long n = ((minutes * 60 + ss) * rate + ff - skipped * (minutes - minutes / 10) + frames % day) % day;
+    if (n < 0) n += day;
+    // Reinsert the skipped labels at each minute except the tenth.
+    const long remainder = n % perTen;
+    n += skipped * (9 * (n / perTen) + std::max(0L, remainder - skipped) / (60 * rate - skipped));
     char b[48];
-    std::snprintf(b, sizeof b, "%02ld:%02ld:%02ld:%02ld", n / (3600 * rate), n / (60 * rate) % 60, n / rate % 60, n % rate);
+    std::snprintf(b, sizeof b, "%02ld:%02ld:%02ld%c%02ld", n / (3600 * rate), n / (60 * rate) % 60,
+                  n / rate % 60, drop ? ';' : ':', n % rate);
     return b;
 }
 
@@ -230,7 +242,6 @@ struct Reader {
             std::string tc = tag(st->metadata);
             if (tc.empty()) tc = tag(fmt->metadata);
             for (unsigned i = 0; i < fmt->nb_streams && tc.empty(); ++i) tc = tag(fmt->streams[i]->metadata);
-            for (auto& ch : tc) if (ch == ';' || ch == '.') ch = ':';  // drop-frame separators: shown as non-drop
             info.timecode = addFrames(tc, 0, av_q2d(rate));
             for (unsigned i = 0; i < fmt->nb_streams; ++i)
                 if (fmt->streams[i]->codecpar->codec_type == AVMEDIA_TYPE_AUDIO) info.audio = true;

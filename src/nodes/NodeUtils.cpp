@@ -2,6 +2,7 @@
 #include "../core/Parallel.h"
 
 #include "../io/MovieIO.h"
+#include "Cryptomatte.h"
 
 #include <chrono>
 #include <mutex>
@@ -65,7 +66,7 @@ MaskMix MaskMix::setup(RenderArgs& a, Node* self, int maskInput) {
 
 static inline int floorDiv(int a, int b) { return a >= 0 ? a / b : -((-a + b - 1) / b); }
 
-std::shared_ptr<Image> downsample(const Image& src, double s) {
+std::shared_ptr<Image> downsample(const Image& src, double s, const std::vector<std::string>& declaredCrypto) {
     int f = std::max(1, (int)std::lround(1.0 / s));
     if (f == 1 || src.bounds.empty()) return std::make_shared<Image>(src);
     const Box& b = src.bounds;
@@ -73,6 +74,8 @@ std::shared_ptr<Image> downsample(const Image& src, double s) {
     auto out = std::make_shared<Image>(ob, src.channels);
     const int n = src.nch();
     const float inv = 1.0f / (float)(f * f);
+    std::vector<crypto::Layer> cryptoLayers;
+    for (const auto& name : crypto::layerNames(src.channels, declaredCrypto)) cryptoLayers.push_back(crypto::findLayer(src.channels, name));
     // output rows in parallel (each reads its own f source rows)
     parallelFor(ob.height(), 8, [&](long r0, long r1) {
         std::vector<float> acc((size_t)ob.width() * n);
@@ -88,6 +91,16 @@ std::shared_ptr<Image> downsample(const Image& src, double s) {
             }
             float* o = out->row(oy);
             for (size_t i = 0; i < acc.size(); ++i) o[i] = acc[i] * inv;
+            // IDs are bit patterns, never averaged as floating-point numbers. Merge
+            // coverage by ID and keep the strongest ranks in each reduced pixel.
+            crypto::CoverageRanks ranks;
+            for (const auto& layer : cryptoLayers)
+                for (int ox = ob.x1; ox < ob.x2; ++ox) {
+                    for (int y = std::max(oy * f, b.y1); y < std::min((oy + 1) * f, b.y2); ++y)
+                        for (int x = std::max(ox * f, b.x1); x < std::min((ox + 1) * f, b.x2); ++x)
+                            ranks.add(src.px(x, y), layer, 1);
+                    ranks.write(out->px(ox, oy), layer, inv);
+                }
         }
     });
     return out;

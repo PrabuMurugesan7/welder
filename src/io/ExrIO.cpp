@@ -1,5 +1,6 @@
 #include "../core/Parallel.h"
 #include "ExrIO.h"
+#include "RasterIO.h"
 
 #include <fstream>
 #include <filesystem>
@@ -83,13 +84,26 @@ json attributesOf(const Imf::Header& h) {
                 for (int c = 0; c < 4; ++c) m.push_back(x->value()[r][c]);
             out[n] = m;
         } else if (auto* x = dynamic_cast<const Imf::TimeCodeAttribute*>(&a)) {
-            char b[32];
-            const Imf::TimeCode& t = x->value();
-            std::snprintf(b, sizeof b, "%02d:%02d:%02d:%02d", t.hours(), t.minutes(), t.seconds(), t.frame());
-            out[n] = b;
+            const double fps = Imf::hasFramesPerSecond(h) ? double(Imf::framesPerSecond(h)) : 0;
+            const auto packing = std::lround(fps) == 50 ? Imf::TimeCode::TV50_PACKING : Imf::TimeCode::TV60_PACKING;
+            out[n] = raster::timecodeFromBcd(x->value().timeAndFlags(packing), fps);
         } else if (auto* x = dynamic_cast<const Imf::StringVectorAttribute*>(&a)) out[n] = x->value();
     }
     return out;
+}
+
+// Custom Cryptomatte layer names may be declared on any part.
+json fileAttributes(Imf::MultiPartInputFile& in) {
+    json result = attributesOf(in.header(0));
+    for (int p = 1; p < in.parts(); ++p) {
+        const auto& header = in.header(p);
+        for (auto it = header.begin(); it != header.end(); ++it) {
+            const std::string key = it.name();
+            if (key.rfind("cryptomatte/", 0) == 0 && key.compare(key.size() - 5, 5, "/name") == 0)
+                if (auto* attr = dynamic_cast<const Imf::StringAttribute*>(&it.attribute())) result[key] = attr->value();
+        }
+    }
+    return result;
 }
 
 void writeAttributes(Imf::Header& h, const json& attrs) {
@@ -437,7 +451,7 @@ ExrFile readExr(const std::string& path) {
             }
         }
         out.image = img;
-        out.attributes = attributesOf(in.header(0));
+        out.attributes = fileAttributes(in);
         for (int p = 0; p < nparts; ++p)
             for (auto it = in.header(p).begin(); it != in.header(p).end(); ++it)
                 if (auto* sa = dynamic_cast<const Imf::StringAttribute*>(&it.attribute())) out.metadata[it.name()] = sa->value();
@@ -458,7 +472,7 @@ ExrHeader readExrHeader(const std::string& path) {
         h.format = L.out.format;
         h.bounds = L.bounds;
         h.channels = L.finalCs;
-        h.attributes = attributesOf(in.header(0));
+        h.attributes = fileAttributes(in);
         return h;
     } catch (const RenderError&) {
         throw;
@@ -486,9 +500,9 @@ void writeExr(const std::string& path, const Image& src, const Format& fmt, cons
         Imf::Header h(disp, dw, (float)fmt.pixelAspect);
         h.compression() = cit->second;
         if (!o.timecode.empty()) {
-            int hh = 0, mm = 0, ss = 0, ff = 0;
-            if (std::sscanf(o.timecode.c_str(), "%d:%d:%d:%d", &hh, &mm, &ss, &ff) == 4)
-                Imf::addTimeCode(h, Imf::TimeCode(hh, mm, ss, ff));
+            const auto packed = raster::timecodeToBcd(o.timecode, o.fps);
+            const auto packing = std::lround(o.fps) == 50 ? Imf::TimeCode::TV50_PACKING : Imf::TimeCode::TV60_PACKING;
+            if (packed != 0xffffffffu) Imf::addTimeCode(h, Imf::TimeCode(packed, 0u, packing));
         }
         if (o.fps > 0) Imf::addFramesPerSecond(h, Imf::guessExactFps(o.fps));
         writeAttributes(h, o.attributes);

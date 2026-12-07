@@ -18,13 +18,35 @@ namespace OCIO = OCIO_NAMESPACE;
 namespace strata::color {
 
 std::string configOf(const Comp* c) {
-    return c && !c->project.ocioConfig.empty() ? c->project.ocioConfig : std::string(kDefaultConfig);
+    if (!c || c->project.ocioConfig.empty()) return kDefaultConfig;
+    const auto& path = c->project.ocioConfig;
+    return path.starts_with("ocio://") ? path : c->resolvePath(path);
 }
 std::string workingOf(const Comp* c) {
     return c && !c->project.workingSpace.empty() ? c->project.workingSpace : std::string(kLinearRec709);
 }
 std::string defaultIntegerSpace(const Comp* c) {
     return c && !c->project.integerSpace.empty() ? c->project.integerSpace : std::string(kSrgbTexture);
+}
+
+void matchProjectSpaces(Comp& comp) {
+    const auto config = configOf(&comp);
+    if (!haveOCIO() || !configError(config).empty()) return;
+    auto& p = comp.project;
+    if (canonical(config, p.workingSpace).empty()) {
+        const auto linear = canonical(config, "scene_linear");
+        if (!linear.empty()) p.workingSpace = linear;
+    }
+    if (canonical(config, p.integerSpace).empty()) {
+        for (const char* role : {kSrgbTexture, "texture_paint", "color_picking", "scene_linear"}) {
+            const auto space = canonical(config, role);
+            if (!space.empty()) { p.integerSpace = space; break; }
+        }
+    }
+    const auto available = displays(config);
+    if (std::find(available.begin(), available.end(), p.viewerDisplay) == available.end()) p.viewerDisplay.clear();
+    const auto choices = views(config, p.viewerDisplay.empty() ? defaultDisplay(config) : p.viewerDisplay);
+    if (std::find(choices.begin(), choices.end(), p.viewerView) == choices.end()) p.viewerView.clear();
 }
 
 namespace {
@@ -171,11 +193,23 @@ bool haveOCIO() {
 std::string configError(const std::string& config) {
 #ifdef STRATA_HAVE_OCIO
     std::string err;
-    return cfg(config, &err) ? "" : err;
+    return cfg(config.empty() ? kDefaultConfig : config, &err) ? "" : err;
 #else
     (void)config;
     return "built without OpenColorIO";
 #endif
+}
+
+std::string reloadConfig(const std::string& config) {
+#ifdef STRATA_HAVE_OCIO
+    {
+        std::lock_guard<std::mutex> lock(gM);
+        OCIO::ClearAllCaches();
+        configs().erase(config.empty() ? kDefaultConfig : config);
+        tcache().clear();
+    }
+#endif
+    return configError(config);
 }
 
 std::vector<SpaceInfo> spaces(const std::string& config) {
@@ -283,7 +317,6 @@ public:
 TransformPtr convert(const std::string& config, const std::string& src, const std::string& dst, std::string* err) {
     if (src == dst) return identityT();
     const int builtinSource=builtinKind(src),builtinDest=builtinKind(dst);
-    if((builtinSource>=4 || builtinDest>=4) && builtinSource>=0 && builtinDest>=0)return std::make_shared<BuiltinTransform>(builtinSource,builtinDest);
 #ifdef STRATA_HAVE_OCIO
     if (auto c = cfg(config, err)) {
         // Welder's own transfer spaces (Cineon, Gamma1.8-2.8, rec709: the DPX / Cineon and integer
@@ -291,6 +324,7 @@ TransformPtr convert(const std::string& config, const std::string& src, const st
         // through a scene-linear space the config does know.
         const bool srcMissing = builtinSource >= 4 && !c->getColorSpace(src.c_str());
         const bool dstMissing = builtinDest >= 4 && !c->getColorSpace(dst.c_str());
+        if (srcMissing && dstMissing) return std::make_shared<BuiltinTransform>(builtinSource, builtinDest);
         if (srcMissing || dstMissing) {
             static const std::pair<const char*, int> pivots[] = {
                 {"ACES2065-1", 3}, {kLinearRec709, 0}, {"lin_rec709", 0}, {"Linear Rec.709 (sRGB)", 0}};
@@ -312,7 +346,7 @@ TransformPtr convert(const std::string& config, const std::string& src, const st
             if (err) *err = "unknown colour space '" + dst + "'";
             return nullptr;
         }
-        return cached("cs|" + config + "|" + src + "|" + dst, [&] { return c->getProcessor(src.c_str(), dst.c_str()); },
+        return cached("cs|" + config + "|" + c->getCacheID() + "|" + src + "|" + dst, [&] { return c->getProcessor(src.c_str(), dst.c_str()); },
                       err);
     }
 #endif
@@ -328,7 +362,7 @@ TransformPtr convert(const std::string& config, const std::string& src, const st
 TransformPtr convertWithContext(const std::string& config,const std::string& src,const std::string& dst,const std::map<std::string,std::string>& vars,std::string* err){
 #ifdef STRATA_HAVE_OCIO
     if(!vars.empty())if(auto c=cfg(config,err)){
-        auto context=c->getCurrentContext()->createEditableCopy();std::string key="context|"+config+"|"+src+"|"+dst;
+        auto context=c->getCurrentContext()->createEditableCopy();std::string key="context|"+config+"|"+c->getCacheID()+"|"+src+"|"+dst;
         for(const auto& [k,v]:vars){context->setStringVar(k.c_str(),v.c_str());key+='|'+k+'='+v;}
         return cached(key,[&]{return c->getProcessor(context,src.c_str(),dst.c_str());},err);
     }
@@ -342,7 +376,7 @@ TransformPtr display(const std::string& config, const std::string& src, const st
                      bool inverse, std::string* err) {
 #ifdef STRATA_HAVE_OCIO
     if (auto c = cfg(config, err)) {
-        return cached("dv|" + config + "|" + src + "|" + d + "|" + v + (inverse ? "|inv" : ""),
+        return cached("dv|" + config + "|" + c->getCacheID() + "|" + src + "|" + d + "|" + v + (inverse ? "|inv" : ""),
                       [&] {
                           auto t = OCIO::DisplayViewTransform::Create();
                           t->setSrc(src.c_str());
@@ -365,7 +399,7 @@ TransformPtr look(const std::string& config, const std::string& src, const std::
                   bool inverse, std::string* err) {
 #ifdef STRATA_HAVE_OCIO
     if (auto c = cfg(config, err)) {
-        return cached("lk|" + config + "|" + src + "|" + dst + "|" + lk + (inverse ? "|inv" : ""),
+        return cached("lk|" + config + "|" + c->getCacheID() + "|" + src + "|" + dst + "|" + lk + (inverse ? "|inv" : ""),
                       [&] {
                           auto t = OCIO::LookTransform::Create();
                           t->setSrc(src.c_str());
@@ -485,15 +519,15 @@ void apply(const Transform& t, Image& img, bool unpremult) {
 std::shared_ptr<const GpuShader> gpuDisplay(const std::string& config, const std::string& src, const std::string& d,
                                             const std::string& v, std::string* err) {
 #ifdef STRATA_HAVE_OCIO
-    std::string key = config + "|" + src + "|" + d + "|" + v;
+    auto c = cfg(config, err);
+    if (!c) return nullptr;
+    std::string key = config + "|" + c->getCacheID() + "|" + src + "|" + d + "|" + v;
     static std::map<std::string, std::shared_ptr<const GpuShader>> cache;
     {
         std::lock_guard<std::mutex> l(gM);
         auto it = cache.find(key);
         if (it != cache.end()) return it->second;
     }
-    auto c = cfg(config, err);
-    if (!c) return nullptr;
     auto s = std::make_shared<GpuShader>();
     try {
         auto t = OCIO::DisplayViewTransform::Create();

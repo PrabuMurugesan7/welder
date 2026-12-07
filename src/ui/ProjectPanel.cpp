@@ -45,7 +45,6 @@ void label(const char* text) {
 }  // namespace
 
 void drawProjectPanel(App& app, UiState& ui, bool* keepOpen) {
-    (void)ui;
     Comp& c = *app.comp;
     ImGui::PushID("project");
     ImGui::PushStyleColor(ImGuiCol_Header, ImVec4(0.32f, 0.32f, 0.36f, 1));
@@ -256,6 +255,12 @@ void drawProjectPanel(App& app, UiState& ui, bool* keepOpen) {
     ImGui::SeparatorText("color (OpenColorIO)");
     {
         std::string cfg = color::configOf(&c);
+        auto selectConfig = [&app](const std::string& path) {
+            projectEdit(app, [path](Comp& comp) {
+                comp.project.ocioConfig = path;
+                color::matchProjectSpaces(comp);
+            });
+        };
         // config: built-in ones or a file
         label("OCIO config");
         static std::string cbuf;
@@ -263,24 +268,25 @@ void drawProjectPanel(App& app, UiState& ui, bool* keepOpen) {
         char tmp[1024];
         std::strncpy(tmp, cbuf.c_str(), sizeof(tmp) - 1);
         tmp[sizeof(tmp) - 1] = 0;
-        ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x - 64);
+        ImGui::SetNextItemWidth(std::max(60.f, ImGui::GetContentRegionAvail().x - 135));
         ImGui::InputTextWithHint("##ocfg", "ocio://studio-config-latest", tmp, sizeof(tmp));
         cbuf = tmp;
         if (ImGui::IsItemDeactivatedAfterEdit()) {
-            std::string v = cbuf;
-            projectEdit(app, [v](Comp& cc) { cc.project.ocioConfig = v; });
+            selectConfig(cbuf);
         }
         if (ImGui::IsItemHovered())
             ImGui::SetTooltip("An OCIO config: a .ocio file, or a built-in one:\n"
                               "ocio://studio-config-latest (ACES, cameras, displays)\n"
                               "ocio://cg-config-latest (ACES, for CG)");
         ImGui::SameLine();
+        if (ImGui::SmallButton("Choose..."))
+            openFileDialog(ui, "OCIO configuration", false, {".ocio"}, selectConfig);
+        ImGui::SameLine();
         if (ImGui::SmallButton("built-in")) ImGui::OpenPopup("ocfgs");
         if (ImGui::BeginPopup("ocfgs")) {
             for (const char* o : {"ocio://studio-config-latest", "ocio://cg-config-latest"})
                 if (ImGui::Selectable(o)) {
-                    std::string v = o;
-                    projectEdit(app, [v](Comp& cc) { cc.project.ocioConfig = v; });
+                    selectConfig(o);
                 }
             ImGui::EndPopup();
         }

@@ -6,6 +6,8 @@ app, using `welder compare`. It writes a report: one line per shot on the termin
 `report.html` and `report.json`. Use it whenever a node mapping changes, and for every script
 someone sends in.
 
+Nested sequence folders are supported. For example, `seqA/sh010` and `seqB/sh010` get separate renders and reports. Use `--shot seqA/sh010` to select one or `--shot sh010` to select both. Relative plate paths resolve from the original script folder or its configured project directory.
+
 ## Shots
 
 Each shot is a folder with one `.nk` file and the reference render of one of its Writes:

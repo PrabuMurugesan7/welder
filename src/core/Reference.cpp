@@ -6,11 +6,14 @@
 #include <ctime>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <map>
 #include <regex>
 #include <set>
+#ifdef _WIN32
+#include <windows.h>
+#endif
 
-#include "FileSave.h"
 
 namespace strata::refs {
 
@@ -57,8 +60,14 @@ std::string userName() {
 
 std::string now() {
     std::time_t t = std::time(nullptr);
+    std::tm utc{};
+#ifdef _WIN32
+    gmtime_s(&utc, &t);
+#else
+    gmtime_r(&t, &utc);
+#endif
     char buf[32];
-    std::strftime(buf, sizeof buf, "%Y-%m-%dT%H:%M:%SZ", std::gmtime(&t));
+    std::strftime(buf, sizeof buf, "%Y-%m-%dT%H:%M:%SZ", &utc);
     return buf;
 }
 
@@ -142,15 +151,7 @@ std::vector<Node*> contents(const Comp& comp, const Node* group) {
     return out;
 }
 
-bool reload(Comp& comp, Node* group, std::string* err) {
-    if (!group || group->type != "Group") {
-        if (err) *err = "not a group";
-        return false;
-    }
-    const std::string pattern = absoluteFor(comp, group->params.str("ref_file"));
-    int version = 0;
-    const std::string path = resolveFile(pattern, group->params.str("ref_version", "latest"), &version, err);
-    if (path.empty()) return false;
+static bool loadMembers(Comp& comp, Node* group, const std::string& path, int version, std::string* err) {
     json file;
     try {
         std::ifstream f(u8(path));
@@ -245,17 +246,66 @@ bool reload(Comp& comp, Node* group, std::string* err) {
     return true;
 }
 
-int reloadAll(Comp& comp) {
-    std::vector<Node*> linked;
-    for (auto& n : comp.nodes)
-        if (n->type == "Group" && !n->params.str("ref_file").empty()) linked.push_back(n.get());
-    int done = 0;
-    for (Node* g : linked) {
-        if (!comp.find(g->name)) continue;  // (inside a group that reloaded before it)
-        std::string err;
-        if (reload(comp, g, &err)) ++done;
-        else comp.warnings.push_back(g->name + ": kept the saved copy of its contents (" + err + ")");
+bool reload(Comp& comp, Node* group, std::string* err) {
+    if (!group || group->type != "Group") {
+        if (err) *err = "not a group";
+        return false;
     }
+    int version = 0;
+    const auto path = resolveFile(absoluteFor(comp, group->params.str("ref_file")),
+                                  group->params.str("ref_version", "latest"), &version, err);
+    return !path.empty() && loadMembers(comp, group, path, version, err);
+}
+
+int reloadAll(Comp& comp) {
+    using Children = std::map<std::string, std::vector<std::string>>;
+    auto isLinked = [](const Node& n) { return n.type == "Group" && !n.params.str("ref_file").empty(); };
+    std::set<std::string> containers;
+    bool hasReferences = false;
+    for (const auto& n : comp.nodes) {
+        if (!n->group.empty()) containers.insert(n->group);
+        if (isLinked(*n)) hasReferences = true;
+    }
+    if (!hasReferences) return 0;
+    Children children;
+    for (const auto& n : comp.nodes)
+        if (containers.count(n->name) || isLinked(*n)) children[n->group].push_back(n->name);
+    int done = 0;
+    std::vector<fs::path> sourceFiles;
+    std::set<std::string> visited;
+    std::function<void(const std::string&, const Children&)> visit = [&](const std::string& name, const Children& tree) {
+        if (!visited.insert(name).second) return;
+        Node* group = comp.find(name);
+        if (!group) return;
+        if (isLinked(*group)) {
+            int version = 0;
+            std::string err;
+            const auto path = resolveFile(absoluteFor(comp, group->params.str("ref_file")),
+                                          group->params.str("ref_version", "latest"), &version, &err);
+            const auto file = u8(path);
+            for (const auto& ancestor : sourceFiles) {
+                std::error_code ec;
+                if (fs::equivalent(ancestor, file, ec)) {
+                    comp.warnings.push_back(name + ": circular group reference to " + path);
+                    return;
+                }
+            }
+            if (!path.empty() && loadMembers(comp, group, path, version, &err)) {
+                ++done;
+                // A parent may add, rename or remove children. Traverse the newly loaded hierarchy.
+                Children updated;
+                for (const auto* member : contents(comp, group)) updated[member->group].push_back(member->name);
+                sourceFiles.push_back(file);
+                for (const auto& child : updated[name]) visit(child, updated);
+                sourceFiles.pop_back();
+                return;
+            }
+            comp.warnings.push_back(name + ": kept the saved copy of its contents (" + err + ")");
+        }
+        const auto it = tree.find(name);
+        if (it != tree.end()) for (const auto& child : it->second) visit(child, tree);
+    };
+    for (const auto& name : children[""]) visit(name, children);
     return done;
 }
 
@@ -275,13 +325,6 @@ bool publish(Comp& comp, Node* group, std::string* outPath, int* outVersion, std
     if (p.digits) {
         const auto v = versionsOnDisk(pattern);
         version = v.empty() ? 1 : v.back() + 1;
-        path = fileFor(p, version);
-    } else {
-        std::ifstream f(u8(pattern));
-        if (f) try {
-                version = json::parse(f).value("welder_reference", json::object()).value("version", 0) + 1;
-            } catch (...) {
-            }
     }
     // the group and its members, as a saved gizmo has them
     std::vector<Node*> members = contents(comp, group);
@@ -304,15 +347,60 @@ bool publish(Comp& comp, Node* group, std::string* outPath, int* outVersion, std
     };
     add(group);
     for (Node* n : members) add(n);
-    json out = {{"strata_nodes", arr},
-                {"welder_reference", {{"version", version}, {"published", now()}, {"by", userName()}, {"from", comp.scriptPath}}}};
     std::error_code ec;
-    if (fs::path(path).has_parent_path()) fs::create_directories(fs::path(path).parent_path(), ec);
-    if (p.digits && fs::exists(path, ec)) {
-        if (err) *err = path + " already exists";
+    auto fail = [&](const std::string& reason) {
+        if (err) *err = path + ": " + reason;
         return false;
+    };
+    if (!p.dir.empty()) fs::create_directories(p.dir, ec);
+    if (ec) return fail(ec.message());
+    for (;; ++version) {
+        if (version > 999999999) return fail("no version numbers available");
+        if (p.digits) path = fileFor(p, version);
+        const fs::path dest = u8(path);
+        fs::path lock = dest;
+        lock += ".publishing";
+        // Directory creation is exclusive, including on shared filesystems. A publisher owns
+        // its staging file until the complete, closed file is renamed into the version list.
+        if (!fs::create_directory(lock, ec)) {
+            if (ec) return fail(ec.message());
+            if (p.digits) continue;
+            return fail("another publish is in progress");
+        }
+        struct Staging {
+            fs::path dir, file;
+            ~Staging() {
+                std::error_code ignored;
+                fs::remove(file, ignored);
+                fs::remove(dir, ignored);
+            }
+        } stage{lock, lock / "group.tmp"};
+        const bool exists = fs::exists(dest, ec);
+        if (ec) return fail(ec.message());
+        if (exists && p.digits) continue;
+        if (exists) {
+            try {
+                std::ifstream previous(dest);
+                version = json::parse(previous).value("welder_reference", json::object()).value("version", 0) + 1;
+            } catch (const std::exception& e) {
+                return fail(e.what());
+            }
+        }
+        json out = {{"strata_nodes", arr}, {"welder_reference", {{"version", version}, {"published", now()},
+                                                                 {"by", userName()}, {"from", comp.scriptPath}}}};
+        std::ofstream f(stage.file, std::ios::binary);
+        f << out.dump(1);
+        f.close();
+        if (!f) return fail("could not write the staged group");
+#ifdef _WIN32
+        if (!MoveFileExW(stage.file.c_str(), dest.c_str(), p.digits ? 0 : MOVEFILE_REPLACE_EXISTING))
+            ec = std::error_code(GetLastError(), std::system_category());
+#else
+        fs::rename(stage.file, dest, ec);
+#endif
+        if (ec) return fail(ec.message());
+        break;
     }
-    if (!savefile::writeAtomic(path, out.dump(1), err)) return false;
     group->params.data["ref_loaded"] = version;
     group->params.data["ref_loaded_file"] = fs::path(path).filename().string();
     if (outPath) *outPath = path;

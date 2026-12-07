@@ -83,7 +83,6 @@ public:
         const V3 eye = params.vec<3>("camera", a.frame, {0, 0, 5});
         const double ambient = params.num("ambient", a.frame, 0.0);
         const bool flipNormals = params.flag("flip_normals", false);
-        const double mix = std::clamp(params.num("mix", a.frame, 1.0), 0.0, 1.0);
 
         MaskMix mm = MaskMix::setup(a, this, 1);
         for (int y = out.bounds.y1; y < out.bounds.y2; ++y)
@@ -122,8 +121,7 @@ public:
                         spec[c] += L.color[c] * atten * sp;
                     }
                 }
-                double w = mix;
-                if (mm.active()) w *= mm.weight(x, y);
+                const double w = mm.weight(x, y);
                 const int rgb[3] = {r, g, b};
                 for (int c = 0; c < 3; ++c) {
                     const double albedo = A[c] >= 0 ? s[A[c]] : 0.0;  // premultiplied, as the image is

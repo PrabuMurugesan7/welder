@@ -211,29 +211,38 @@ Raster readDpx(const std::string& path) {
     return r;
 }
 
-std::string timecodeFromBcd(uint32_t bcd) {
+// High-frame-rate SMPTE labels store pairs of frames plus a field mark.
+std::string timecodeFromBcd(uint32_t bcd, double fps) {
     if (bcd == 0xffffffffu) return "";
-    auto two = [&](int shift, int maxTens, int max) -> int {
-        const int t = (bcd >> (shift + 4)) & 0xf, u = (bcd >> shift) & 0xf;
-        if (t > maxTens || u > 9 || t * 10 + u > max) return -1;
-        return t * 10 + u;
+    auto two = [&](int shift, unsigned mask) {
+        const int units = (bcd >> shift) & 15;
+        return units > 9 ? 100 : int((bcd >> (shift + 4)) & mask) * 10 + units;
     };
-    // the high bits of the frame and seconds digits carry flags (drop frame, colour frame, field mark)
-    const int hh = two(24, 2, 23), mm = two(16, 5, 59), ss = (int)(((bcd >> 12) & 0x7) * 10 + ((bcd >> 8) & 0xf)),
-              ff = (int)(((bcd >> 4) & 0x3) * 10 + (bcd & 0xf));
-    if (hh < 0 || mm < 0 || ss > 59 || ff > 59 || ((bcd >> 8) & 0xf) > 9 || (bcd & 0xf) > 9) return "";
-    char b[16];
-    std::snprintf(b, sizeof b, "%02d:%02d:%02d:%02d", hh, mm, ss, ff);
+    const int hh = two(24, 3), mm = two(16, 7), ss = two(8, 7);
+    int ff = two(0, 3);
+    if (hh > 23 || mm > 59 || ss > 59 || ff > 29) return "";
+    const int rate = (int)std::lround(fps);
+    if (rate == 50 || rate == 60) ff = 2 * ff + ((bcd >> (rate == 50 ? 31 : 15)) & 1);
+    char b[24];
+    std::snprintf(b, sizeof b, "%02d:%02d:%02d%c%02d", hh, mm, ss, (bcd & 0x40) ? ';' : ':', ff);
     return b;
 }
 
-uint32_t timecodeToBcd(const std::string& tc) {
+uint32_t timecodeToBcd(const std::string& tc, double fps) {
     int hh, mm, ss, ff;
-    char c1, c2, c3;
-    if (std::sscanf(tc.c_str(), "%d%c%d%c%d%c%d", &hh, &c1, &mm, &c2, &ss, &c3, &ff) != 7) return 0xffffffffu;
-    if (hh < 0 || hh > 23 || mm < 0 || mm > 59 || ss < 0 || ss > 59 || ff < 0 || ff > 59) return 0xffffffffu;
-    auto bcd = [](int v) { return (uint32_t)((v / 10) << 4 | (v % 10)); };
-    return bcd(hh) << 24 | bcd(mm) << 16 | bcd(ss) << 8 | bcd(ff);
+    char sep, extra;
+    if (std::sscanf(tc.c_str(), "%d:%d:%d%c%d%c", &hh, &mm, &ss, &sep, &ff, &extra) != 5 ||
+        (sep != ':' && sep != ';') || hh < 0 || hh > 23 || mm < 0 || mm > 59 || ss < 0 || ss > 59 || ff < 0) return 0xffffffffu;
+    uint32_t flags = sep == ';' ? 0x40u : 0u;
+    const int rate = (int)std::lround(fps);
+    if (rate == 50 || rate == 60) {
+        if (ff >= rate) return 0xffffffffu;
+        flags |= uint32_t(ff & 1) << (rate == 50 ? 31 : 15);
+        ff /= 2;
+    }
+    if (ff > 29) return 0xffffffffu;
+    auto bcd = [](int v) { return uint32_t((v / 10) << 4 | (v % 10)); };
+    return flags | bcd(hh) << 24 | bcd(mm) << 16 | bcd(ss) << 8 | bcd(ff);
 }
 
 FileTimecode dpxTimecode(const std::string& path) {
@@ -244,7 +253,6 @@ FileTimecode dpxTimecode(const std::string& path) {
     Bytes b{h, sizeof h, true};
     if (std::memcmp(h, "XPDS", 4) == 0) b.be = false;
     else if (std::memcmp(h, "SDPX", 4) != 0) return t;
-    t.timecode = timecodeFromBcd(b.u32(1920));
     auto rate = [&](size_t o) {
         const uint32_t v = b.u32(o);
         float r;
@@ -253,6 +261,7 @@ FileTimecode dpxTimecode(const std::string& path) {
     };
     t.fps = rate(1940);              // TV header frame rate
     if (t.fps <= 0) t.fps = rate(1724);  // film header frame rate
+    t.timecode = timecodeFromBcd(b.u32(1920), t.fps);
     return t;
 }
 
@@ -305,7 +314,7 @@ void writeDpx(const std::string& path, const Raster& src, int bits, double fps, 
         o.putf(1724, (float)fps);  // film header frame rate
         o.putf(1940, (float)fps);  // TV header frame rate
     }
-    if (const uint32_t tc = timecodeToBcd(timecode); tc != 0xffffffffu) {
+    if (const uint32_t tc = timecodeToBcd(timecode, fps); tc != 0xffffffffu) {
         o.put32(1920, tc);  // TV header SMPTE timecode
         o.put32(1924, 0);   // user bits
     }
