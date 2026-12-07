@@ -140,6 +140,7 @@ add_library(strata_core STATIC
   src/nodes/Geo.cpp
   src/nodes/Scene3D.cpp
   src/nodes/SceneImport.cpp
+  src/nodes/GeoExchange.cpp
   src/nodes/VanishCam.cpp
   third_party/ufbx/ufbx.c
   src/nodes/Scanline.cpp
@@ -324,11 +325,21 @@ endif()
 
 # ---------------------------------------------------------------- Blender bridge script (embedded)
 file(READ ${CMAKE_CURRENT_SOURCE_DIR}/blender/strata_bridge.py STRATA_BRIDGE_PY)
+# Keep individual raw literals below the MSVC 16 KiB limit without changing script bytes.
+string(REPLACE "\n" "\n)STRATAPY\"\nR\"STRATAPY(" STRATA_BRIDGE_PY "${STRATA_BRIDGE_PY}")
 file(WRITE ${CMAKE_CURRENT_BINARY_DIR}/generated/BlenderBridgeScript.h.tmp
      "// Generated from blender/strata_bridge.py\n#pragma once\nstatic const char* const kStrataBridgeScript = R\"STRATAPY(${STRATA_BRIDGE_PY})STRATAPY\";\n")
 configure_file(${CMAKE_CURRENT_BINARY_DIR}/generated/BlenderBridgeScript.h.tmp
                ${CMAKE_CURRENT_BINARY_DIR}/generated/BlenderBridgeScript.h COPYONLY)
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/blender/strata_bridge.py)
+# ReadGeo's reader for Alembic / USD / FBX / glTF (run in Blender)
+file(READ ${CMAKE_CURRENT_SOURCE_DIR}/blender/strata_geo_import.py STRATA_GEO_IMPORT_PY)
+string(REPLACE "\n" "\n)STRATAPY\"\nR\"STRATAPY(" STRATA_GEO_IMPORT_PY "${STRATA_GEO_IMPORT_PY}")
+file(WRITE ${CMAKE_CURRENT_BINARY_DIR}/generated/GeoImportScript.h.tmp
+     "// Generated from blender/strata_geo_import.py\n#pragma once\nstatic const char* const kStrataGeoImportScript = R\"STRATAPY(${STRATA_GEO_IMPORT_PY})STRATAPY\";\n")
+configure_file(${CMAKE_CURRENT_BINARY_DIR}/generated/GeoImportScript.h.tmp
+               ${CMAKE_CURRENT_BINARY_DIR}/generated/GeoImportScript.h COPYONLY)
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/blender/strata_geo_import.py)
 target_include_directories(strata_core PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/generated)
 
 # ---------------------------------------------------------------- FFmpeg (optional: movie Read / Write)
@@ -535,6 +546,10 @@ if(Python3_FOUND)
   add_test(NAME nk_compare
            COMMAND ${CMAKE_COMMAND} -E env WELDER_BIN=$<TARGET_FILE:welder> ${Python3_EXECUTABLE} -m unittest discover -s tests -p test_nk_compare.py
            WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
+  # R11: WriteGeo / ReadGeo / BlenderRender lights through a real Blender (skipped without one)
+  add_test(NAME geo_exchange
+           COMMAND ${CMAKE_COMMAND} -E env WELDER_BIN=$<TARGET_FILE:welder> ${Python3_EXECUTABLE} -m unittest discover -s tests -p test_geo_exchange.py
+           WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
   # The user manual (Help > User Manual) beside the built editor; the packages make their own.
   if(WIN32)
     set(WELDER_MANUAL_OS win)
@@ -640,6 +655,10 @@ if(STRATA_BUILD_UI)
     target_link_libraries(strata_miniaudio PUBLIC ${CMAKE_DL_LIBS} Threads::Threads m)
   endif()
   target_link_libraries(welder_ui PRIVATE strata_core strata_imgui strata_miniaudio)
+  if(MSVC)
+    # The Windows GUI target uses a standard main(argc, argv).
+    target_link_options(welder_ui PRIVATE /ENTRY:mainCRTStartup)
+  endif()
   if(WIN32)
     target_link_libraries(welder_ui PRIVATE dwrite)
   endif()

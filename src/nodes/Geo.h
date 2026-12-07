@@ -6,7 +6,9 @@
 //   Card, Cube, Sphere, Cylinder, ReadGeo (OBJ)
 //                 geometry (inputs: img = the texture, axis = parent)
 //   TransformGeo  moves the geometry coming in (inputs: geo, axis)
-//   Scene         gathers geometry, cameras and axes
+//   Light         a point, spot, directional or area light (input: axis); BlenderRender lights
+//                 the scene with it and WriteGeo exports it
+//   Scene         gathers geometry, cameras, lights and axes
 //   Project3D     a material: projects its image through a camera (inputs: img, cam)
 //   ScanlineRender renders the scene through a camera (inputs: bg, obj/scn, cam)
 // Transform params: translate, rotate, scaling, uniform_scale, pivot, rot_order.
@@ -79,6 +81,28 @@ struct AxisItem {
     Node* node = nullptr;
     M4 xform;
 };
+// A light. It points down its own -Z, as a camera looks.
+// Intensity: a white diffuse surface facing the light renders to colour x intensity x 2^exposure
+// (a directional light), or that over the distance squared (point, spot and area lights,
+// an area light seen straight on). BlenderRender and WriteGeo convert it to Blender's watts.
+struct Light {
+    enum Type { Point, Spot, Directional, Area } type = Point;
+    V3 color = V3(1, 1, 1);       // colour x intensity x 2^exposure
+    double cone = 30;             // spot: the cone's full angle, degrees
+    double penumbra = 0.15;       // spot: the soft edge, 0..1 of the cone
+    double sizeX = 1, sizeY = 1;  // area: its size (scaled by the node's scale too)
+    bool disk = false;            // area: an ellipse instead of a rectangle
+    double radius = 0;            // point / spot: the bulb's radius (soft shadows); directional: the sun's angle, degrees
+    bool shadows = true;
+    static const char* typeName(Type t);
+};
+
+struct LightItem {
+    Node* node = nullptr;
+    M4 xform;  // light -> world
+    Light light;
+};
+
 struct PointsItem {
     Node* node = nullptr;
     std::vector<V3> points;
@@ -93,7 +117,11 @@ struct SceneData {
     std::vector<CameraItem> cameras;
     std::vector<AxisItem> axes;
     std::vector<PointsItem> points;
+    std::vector<LightItem> lights;
 };
+
+// The light a Light node gives at a frame (none for other nodes, or a disabled one).
+std::optional<Light> lightOf(Node* n, double frame);
 
 // What kind of 3D node this is.
 bool isGeometry(const Node* n);      // Card, Cube, Sphere, Cylinder, ReadGeo
@@ -103,6 +131,10 @@ bool isTransformable(const Node* n); // has translate / rotate / scaling knobs
 
 // Geometry flowing out of a geometry-flow node (or a ScanlineRender's obj input).
 std::vector<Object> geometryOf(Node* n, double frame, Engine* e);
+// What a scene input holds for BlenderRender and WriteGeo: the geometry, and the lights, cameras
+// (Camera, CameraTracker, VanishingCamera) and axes plugged into it (into Scene nodes, or the
+// node itself), with any TransformGeo above them applied.
+SceneData sceneOf(Node* n, double frame, Engine* e);
 // Everything 3D upstream of `n` for the viewer (cameras, axes, point clouds too);
 // when nothing upstream is 3D, the whole comp's 3D.
 SceneData viewerScene(Comp& comp, Node* n, double frame, Engine* e);

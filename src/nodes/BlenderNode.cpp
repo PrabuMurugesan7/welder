@@ -22,6 +22,7 @@
 #include "BlenderBridgeScript.h"
 #include "Cam3D.h"
 #include "Cryptomatte.h"
+#include "GeoExchange.h"
 #include "NodeUtils.h"
 
 namespace strata {
@@ -226,19 +227,8 @@ namespace {
 
 using namespace blender;
 
-json matrixJson(const geo::M4& m) {
-    json a = json::array();
-    for (int r = 0; r < 4; ++r) a.push_back({m.m[r][0], m.m[r][1], m.m[r][2], m.m[r][3]});
-    return a;
-}
-
-geo::M4 cameraMatrix(const cam3d::Camera& c) {
-    geo::M4 m = geo::M4::rotation(c.R);
-    m.m[0][3] = c.C.x;
-    m.m[1][3] = c.C.y;
-    m.m[2][3] = c.C.z;
-    return m;
-}
+using geoexchange::cameraMatrix;
+using geoexchange::matrixJson;
 
 std::string hex(uint64_t h) {
     char b[17];
@@ -366,7 +356,7 @@ public:
             if (!ec) h = hashCombine(h, (uint64_t)t.time_since_epoch().count());
         }
         h = hashString(findBlender(params.str("blender", "")), h);
-        static const uint64_t bridge = hashString(std::string(bridgeScript()) + "|cache v3");  // new bridge, new frames
+        static const uint64_t bridge = hashString(std::string(bridgeScript()) + "|cache v4");  // new bridge, new frames
         return hashCombine(h, bridge);
     }
 
@@ -511,11 +501,13 @@ private:
         } else
             j["camera"] = nullptr;
 
-        // geometry
-        json objs = json::array();
+        // geometry, lights and the scene's own cameras
+        json objs = json::array(), lights = json::array(), cams = json::array();
         if (input(1)) {
+            std::vector<geo::SceneData> scenes;
+            for (double g : keys) scenes.push_back(geo::sceneOf(input(1), g, &e));
             std::vector<std::vector<geo::Object>> per;
-            for (double g : keys) per.push_back(geo::geometryOf(input(1), g, &e));
+            for (auto& s : scenes) per.push_back(s.objects);
             const auto& first = per[1];
             std::string mode = params.str("geometry", "visible");
             for (size_t i = 0; i < first.size(); ++i) {
@@ -525,22 +517,8 @@ private:
                 oj["name"] = o.node ? o.node->name : "strata";
                 oj["mode"] = mode;
                 oj["shader"] = params.str("shader", "principled");
-                // the mesh (object space), once
-                const geo::Mesh& m = *o.mesh;
-                uint64_t mh = hashBytes(m.P.data(), m.P.size() * sizeof(float), hashBytes(m.UV.data(), m.UV.size() * sizeof(float)));
-                fs::path mp = root / ("mesh_" + hex(mh) + ".bin");
-                if (!fs::exists(mp, ec)) {
-                    std::ofstream mf(mp.string() + ".part", std::ios::binary);
-                    uint32_t n = (uint32_t)m.triangles();
-                    mf.write((const char*)&n, 4);
-                    mf.write((const char*)m.P.data(), (std::streamsize)(n * 9 * sizeof(float)));
-                    std::vector<float> uv(m.UV);
-                    uv.resize((size_t)n * 6, 0.0f);
-                    mf.write((const char*)uv.data(), (std::streamsize)(uv.size() * sizeof(float)));
-                    mf.close();
-                    fs::rename(mp.string() + ".part", mp, ec);
-                }
-                oj["mesh"] = str(mp);
+                // the mesh (object space, with its normals), once
+                oj["mesh"] = geoexchange::writeMesh(*o.mesh, str(root));
                 json fr = json::object();
                 for (size_t k = 0; k < keys.size(); ++k) {
                     const geo::M4& x = i < per[k].size() ? per[k][i].xform : o.xform;
@@ -559,8 +537,37 @@ private:
                 }
                 objs.push_back(oj);
             }
+            // lights and cameras by node, keyed on the frames they're in
+            std::map<std::string, json> L, Cm;
+            std::vector<std::string> lorder, corder;
+            for (size_t k = 0; k < keys.size(); ++k) {
+                const std::string fk = std::to_string((int)keys[k]);
+                for (auto& li : scenes[k].lights) {
+                    json& x = L[li.node->name];
+                    if (x.is_null()) {
+                        lorder.push_back(li.node->name);
+                        x = geoexchange::lightProps(li.light);
+                        x["name"] = li.node->name;
+                        x["frames"] = json::object();
+                    }
+                    x["frames"][fk] = geoexchange::lightKey(li);
+                }
+                for (auto& ci : scenes[k].cameras) {
+                    if (useInput && ci.node == input(0)) continue;  // the render camera, already there
+                    json& x = Cm[ci.node->name];
+                    if (x.is_null()) {
+                        corder.push_back(ci.node->name);
+                        x = {{"name", ci.node->name}, {"frames", json::object()}};
+                    }
+                    x["frames"][fk] = geoexchange::cameraKey(ci.cam);
+                }
+            }
+            for (auto& n : lorder) lights.push_back(L[n]);
+            for (auto& n : corder) cams.push_back(Cm[n]);
         }
         j["objects"] = objs;
+        j["lights"] = lights;
+        j["cameras"] = cams;
         json fl = json::array();
         for (auto& [g, p] : frames) fl.push_back({{"frame", (int)g}, {"out", p}});
         j["frames"] = fl;

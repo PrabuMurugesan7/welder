@@ -1749,6 +1749,8 @@ void drawViewer3DPane(App& app, UiState& ui, ImVec2 p0, ImVec2 size, bool intera
                     if (inBox(c.cam.C)) hit.push_back(c.node->name);
                 for (auto& x : sd.axes)
                     if (inBox(x.xform.translation())) hit.push_back(x.node->name);
+                for (auto& x : sd.lights)
+                    if (inBox(x.xform.translation())) hit.push_back(x.node->name);
             } else {
                 V3 o, r;
                 v.ray(mouse, p0, o, r);
@@ -1777,6 +1779,7 @@ void drawViewer3DPane(App& app, UiState& ui, ImVec2 p0, ImVec2 size, bool intera
                 const std::string before = name;
                 for (auto& c : sd.cameras) pickNear(c.cam.C, c.node);
                 for (auto& x : sd.axes) pickNear(x.xform.translation(), x.node);
+                for (auto& x : sd.lights) pickNear(x.xform.translation(), x.node);
                 if (name != before) hitPart.clear(), partNode = nullptr;
                 if (!name.empty()) hit.push_back(name);
             }
@@ -1843,6 +1846,57 @@ void drawViewer3DPane(App& app, UiState& ui, ImVec2 p0, ImVec2 size, bool intera
             for (int k = 0; k < 3; ++k)
                 job->lines.add(o, o + cam3d::normalize(x.xform.dir(V3(k == 0, k == 1, k == 2))) * L,
                                sel ? IM_COL32(70, 255, 140, 255) : kAxisCol[k]);
+        }
+        for (auto& x : sd.lights) {  // lights: a star, a cone, parallel rays or the lit area; all point down -Z
+            const ImU32 col = isSelected(app, x.node) ? IM_COL32(70, 255, 140, 255) : IM_COL32(255, 210, 80, 255);
+            const V3 o = x.xform.translation();
+            const V3 X = cam3d::normalize(x.xform.dir(V3(1, 0, 0))), Y = cam3d::normalize(x.xform.dir(V3(0, 1, 0))),
+                     Z = cam3d::normalize(x.xform.dir(V3(0, 0, 1)));
+            const double S = v.ortho ? 30.0 / v.ppu : std::max(0.15, s.dist * 0.04);
+            auto ring = [&](const V3& c, const V3& a, const V3& b, double r) {
+                for (int i = 0; i < 16; ++i) {
+                    const double t0 = 2 * M_PI * i / 16, t1 = 2 * M_PI * (i + 1) / 16;
+                    job->lines.add(c + a * (r * std::cos(t0)) + b * (r * std::sin(t0)), c + a * (r * std::cos(t1)) + b * (r * std::sin(t1)), col);
+                }
+            };
+            switch (x.light.type) {
+                case geo::Light::Point:
+                    for (const V3& d : {X, Y, Z, cam3d::normalize(X + Y + Z), cam3d::normalize(X - Y + Z), cam3d::normalize(X + Y - Z),
+                                        cam3d::normalize(X - Y - Z)})
+                        job->lines.add(o - d * (S * 0.6), o + d * (S * 0.6), col);
+                    break;
+                case geo::Light::Spot: {
+                    const double len = 2.5 * S, r = len * std::tan(x.light.cone * M_PI / 360);
+                    const V3 c = o - Z * len;
+                    ring(c, X, Y, r);
+                    for (int i = 0; i < 4; ++i) {
+                        const double t = M_PI / 2 * i;
+                        job->lines.add(o, c + X * (r * std::cos(t)) + Y * (r * std::sin(t)), col);
+                    }
+                    break;
+                }
+                case geo::Light::Directional:
+                    ring(o, X, Y, S * 0.5);
+                    for (const V3& off : {V3(0, 0, 0), X * (S * 0.5), X * (-S * 0.5), Y * (S * 0.5), Y * (-S * 0.5)})
+                        job->lines.add(o + off, o + off - Z * (2.5 * S), col);
+                    break;
+                case geo::Light::Area: {
+                    const double hx = x.light.sizeX / 2, hy = x.light.sizeY / 2;
+                    if (x.light.disk) {
+                        for (int i = 0; i < 24; ++i) {
+                            const double t0 = 2 * M_PI * i / 24, t1 = 2 * M_PI * (i + 1) / 24;
+                            job->lines.add(x.xform.point(V3(hx * std::cos(t0), hy * std::sin(t0), 0)),
+                                           x.xform.point(V3(hx * std::cos(t1), hy * std::sin(t1), 0)), col);
+                        }
+                    } else {
+                        const V3 c[4] = {x.xform.point(V3(-hx, -hy, 0)), x.xform.point(V3(hx, -hy, 0)), x.xform.point(V3(hx, hy, 0)),
+                                         x.xform.point(V3(-hx, hy, 0))};
+                        for (int i = 0; i < 4; ++i) job->lines.add(c[i], c[(i + 1) % 4], col);
+                    }
+                    job->lines.add(o, o - Z * (1.5 * S), col);
+                    break;
+                }
+            }
         }
         if (Node* et = editTarget(app)) {  // editing: points / edges / faces, the selected ones orange
             const auto& em = editMesh(et);
@@ -1972,6 +2026,10 @@ void drawViewer3DPane(App& app, UiState& ui, ImVec2 p0, ImVec2 size, bool intera
         ImVec2 q;
         if (c.node->name != v.camNode && v.screen(c.cam.C, p0, q))
             dl->AddText(ImVec2(q.x + 6, q.y + 4), IM_COL32(230, 230, 230, 200), c.node->name.c_str());
+    }
+    for (auto& x : sd.lights) {
+        ImVec2 q;
+        if (v.screen(x.xform.translation(), p0, q)) dl->AddText(ImVec2(q.x + 6, q.y + 4), IM_COL32(240, 220, 150, 200), x.node->name.c_str());
     }
     for (auto& o : sd.objects) {  // card names
         if (o.part.empty()) continue;
@@ -2246,6 +2304,8 @@ bool viewer3DHotkeys(App& app, UiState& ui) {
         for (auto& c : sd.cameras)
             if (!selOnly || isSelected(app, c.node)) addPt(c.cam.C);
         for (auto& x : sd.axes)
+            if (!selOnly || isSelected(app, x.node)) addPt(x.xform.translation());
+        for (auto& x : sd.lights)
             if (!selOnly || isSelected(app, x.node)) addPt(x.xform.translation());
         if (!selOnly)
             for (auto& p : sd.points)

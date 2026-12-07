@@ -2210,6 +2210,24 @@ std::vector<NodeDef> build() {
                  "the image, 'multiply albedo' relights an albedo pass (empty: the image's rgb), 'light only' gives "
                  "the light alone to grade and merge."});
     d.push_back({"Axis", "3D", xform({}), "A transform to parent cameras, geometry and other axes to (their axis input)."});
+    d.push_back({"Light", "3D",
+                 xform({Div("Light"), C("light_type", "type", "point", {"point", "spot", "directional", "area"}),
+                        Col("color", "colour", 1),
+                        F("intensity", "intensity", 1, 0, 100,
+                          "A white surface facing the light renders to this (a directional light), or to this over the distance "
+                          "squared (point, spot and area lights)"),
+                        F("exposure", "exposure", 0, -10, 10, "stops: the intensity x 2^exposure"),
+                        When(F("cone_angle", "cone angle", 30, 1, 180, "the cone's full angle, degrees"), "light_type=spot"),
+                        When(F("penumbra", "penumbra", 0.15, 0, 1, "the soft edge, as a fraction of the cone"), "light_type=spot"),
+                        When(XY("size", "size", json::array({1, 1}), 0, 100), "light_type=area"),
+                        When(C("shape", "shape", "rectangle", {"rectangle", "disk"}), "light_type=area"),
+                        When(F("radius", "radius", 0.05, 0, 10, "the bulb's size: larger gives softer shadows"), "light_type=point|spot"),
+                        When(F("angle", "angle", 0.5, 0, 90, "the sun's size in the sky, degrees: larger gives softer shadows"),
+                             "light_type=directional"),
+                        B("cast_shadows", "cast shadows", true)}),
+                 "A light for BlenderRender and WriteGeo: point, spot, directional (a sun) or area. It points down its -Z, as a "
+                 "camera looks; plug it into a Scene with the geometry. Intensity 1 lights a white surface facing it to 1 "
+                 "(at 1 unit away, for point, spot and area lights)."});
     d.push_back({"Card", "3D", xform({Div("Card"), I("rows", "rows", 4, 1, 64), I("columns", "columns", 4, 1, 64),
                                       B("image_aspect", "image aspect", true)}),
                  "A flat card, 1 unit wide, textured with its img input."});
@@ -2222,7 +2240,13 @@ std::vector<NodeDef> build() {
                                           I("rows", "rows", 1, 1, 64), I("columns", "columns", 30, 3, 256),
                                           B("close_top", "close top", false), B("close_bottom", "close bottom", false)}),
                  "A cylinder along Y."});
-    d.push_back({"ReadGeo", "3D", xform({Div("File"), File("file", "file")}), "Reads an OBJ model (with its UVs), textured with its img input."});
+    d.push_back({"ReadGeo", "3D",
+                 xform({Div("File"), File("file", "file"), InfoRow("readgeo", ""),
+                        Btn("readgeo_import", "Cameras and lights", "Camera and Light nodes for the cameras and lights in the file, animated"),
+                        Same(Btn("readgeo_reload", "Reload", "Read the file again"))}),
+                 "Reads a model, textured with its img input: OBJ (with its UVs), and through your Blender Alembic (.abc), USD "
+                 "(.usd / .usda / .usdc / .usdz), FBX and glTF (.glb / .gltf), animated as in the file. All its meshes become one; "
+                 "the file's cameras and lights can be made into Camera and Light nodes."});
     {
         auto k = xform({});
         k.insert(k.begin(),
@@ -2267,7 +2291,19 @@ std::vector<NodeDef> build() {
                      "and remesh here. UVs are kept through every edit."});
     }
     d.push_back({"TransformGeo", "3D", xform({}), "Moves the geometry coming into it."});
-    d.push_back({"Scene", "3D", {}, "Gathers geometry, cameras and axes for ScanlineRender and the 3D view."});
+    d.push_back({"Scene", "3D", {}, "Gathers geometry, cameras, lights and axes for ScanlineRender, BlenderRender, WriteGeo and the 3D view."});
+    d.push_back({"WriteGeo", "3D",
+                 {File("file", "file"), File("blender", "blender executable"),
+                  Div("Include"), B("geometry", "geometry", true), Same(B("cameras", "cameras", true)), Same(B("lights", "lights", true)),
+                  Same(B("axes", "axes (as empties)", true)),
+                  Tip(B("textures", "textures", true),
+                      "Each object's texture as an EXR beside the file, in its material (USD, .blend and FBX; Alembic has no materials)"),
+                  Tip(I("frame_offset", "frame offset", 0, -100000, 100000), "Added to Welder's frame numbers in the file"),
+                  Btn("write_render", "Export", "Export the scene over the project range (or the frames the render asks for)"),
+                  InfoRow("writegeo", "")},
+                 "Exports the 3D scene on its scn input - geometry with its UVs and textures, cameras, lights and axes, animated "
+                 "over the frames rendered - as Alembic (.abc), USD (.usd / .usda / .usdc / .usdz), a .blend or FBX, through your "
+                 "Blender. A camera on the cam input goes in too (a solved CameraTracker, say). Renders like a Write."});
     d.push_back({"Project3D", "3D", {B("crop", "crop", true)},
                  "A material: projects its img through its cam input onto the geometry it feeds (camera projection)."});
     d.push_back({"ScanlineRender", "3D",

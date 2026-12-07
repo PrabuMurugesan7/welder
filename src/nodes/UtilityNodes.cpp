@@ -302,6 +302,9 @@ void register3DNodes();
 namespace scene3d {
 void registerScene3DNode();
 }
+namespace geoexchange {
+void registerNodes();
+}
 namespace vanish {
 void registerNode();
 }
@@ -357,6 +360,7 @@ void registerBuiltinNodes() {
     registerDrawExtraNodes();
     registerMarkupNode();
     registerBlenderNodes();
+    geoexchange::registerNodes();
     registerCreativeNodes();
     registerCGNodes();
     registerRelightNode();
