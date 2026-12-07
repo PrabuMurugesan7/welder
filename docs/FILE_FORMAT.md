@@ -35,6 +35,11 @@ A comp is a JSON file (`.strata`, the older extension, is the same format and st
   the timeline's range menu: `global` (the project range), `input` (the viewed
   node's input, from the Read nodes upstream) or `custom` (`timeline.custom`). `proxy_mode` only
   affects the viewer; Write nodes always render full size.
+* `project.audio` is the comp's sound track: `file` (a WAV / AIFF / MP3 / AAC / FLAC file, or a
+  movie with sound; relative paths resolve like Read paths), `start` (the comp frame it starts
+  on, default 1), `gain_db` (0), `mute` (false). The editor draws it in the timeline and plays
+  it with the viewer. Movie Writes mux it in unless they name an `audio_file` of their own or
+  have `comp_audio` off. Left out when there is no sound track.
 * `project.color` is the colour management (OpenColorIO 2.5): `config` (a file,
   or a built-in such as `ocio://studio-config-latest`), `working` (the space
   nodes work in), `integer` (the default space of 8/10/12/16-bit files and

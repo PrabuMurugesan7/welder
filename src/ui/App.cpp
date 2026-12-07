@@ -14,6 +14,7 @@
 #include "color/Color.h"
 
 #include "nodes/NodeUtils.h"
+#include "nodes/Cryptomatte.h"
 #include "nodes/Planar.h"
 #include "nodes/CamSolve.h"
 #include "nodes/CameraTrackerNode.h"
@@ -339,7 +340,8 @@ void App::infoLoop() {
 ImagePtr App::renderCached(Engine& e, Node* n, double f, const Box& show, bool* fromDisk) {
     if (fromDisk) *fromDisk = false;
     // proxy / preview passes and RAM hits don't need the disk
-    if (!disk_ || e.isCached(n, f, show)) return e.renderRegion(n, f, show);
+    if (!disk_ || e.isCached(n, f, show) || crypto::hasRankedChannels(e.channels(n, f)))
+        return e.renderRegion(n, f, show);  // the viewer's disk cache stores half floats
     const uint64_t key = DiskCache::key(e.hash(n, f), show);
     if (ImagePtr img = disk_->load(key)) {
         if (fromDisk) *fromDisk = true;
@@ -1324,7 +1326,8 @@ void App::storeFrame(const ViewResult& r, uint64_t gen, double scale, const Box&
     // (WELDER_FLOAT_FRAME_CACHE=1: full floats, as before - for comparisons)
     static const bool asFloat = std::getenv("WELDER_FLOAT_FRAME_CACHE") != nullptr;
     CachedFrame cf{r, nullptr, nullptr, gen, scale, region, compare, 0, r.content};
-    if (!asFloat) {
+    const auto hasIds = [](const ImagePtr& im) { return im && crypto::hasRankedChannels(im->channels); };
+    if (!asFloat && !hasIds(r.image) && !hasIds(r.imageB)) {
         cf.image = HalfImage::pack(r.image);
         cf.imageB = HalfImage::pack(r.imageB);
         cf.r.image = cf.r.imageB = nullptr;

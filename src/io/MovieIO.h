@@ -34,8 +34,25 @@ struct Info {
     std::string codec;
     std::string transfer;
     std::string profile;  // e.g. ProRes "HQ", "4444"; DNxHR "DNXHR HQX"
+    std::string timecode; // the first frame's timecode "HH:MM:SS:FF" (a QuickTime tmcd track, MXF / MP4 tag); "": none
+    bool audio = false;   // the file has an audio stream
 };
 Info probe(const std::string& path);  // throws RenderError
+
+// Timecode arithmetic at a whole-frame rate (24, 25, 30, ...; 23.976 counts as 24, 29.97 as 30,
+// non-drop-frame): "HH:MM:SS:FF" + frames. "" when tc doesn't parse.
+std::string addFrames(const std::string& tc, long frames, double fps);
+
+// The audio of a movie or sound file (WAV, AIFF, MP3, AAC, FLAC, ALAC, PCM in MOV / MXF...),
+// decoded whole and resampled to `rate` Hz, interleaved float in -1..1. Cached by path and
+// modification time. Throws RenderError when the file has no audio this build can decode.
+struct Audio {
+    int rate = 48000, channels = 2;
+    std::vector<float> samples;  // frames * channels
+    double seconds() const { return channels && rate ? (double)samples.size() / channels / rate : 0; }
+};
+std::shared_ptr<const Audio> readAudio(const std::string& path, int rate = 48000, int channels = 2);
+bool audioAvailable();  // built with the audio decoders and resampler
 
 // The frame is shared with the reader's one-frame cache (no 4K copy per call).
 std::shared_ptr<const raster::Raster> readFrame(const std::string& path, int index);

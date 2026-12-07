@@ -1,8 +1,10 @@
 // Project Settings panel (the classic Root node): frame range, fps, format, proxy,
 // project directory. Opened with S over the node graph or Edit > Project Settings.
 #include <cmath>
+#include <algorithm>
 #include <cstring>
 
+#include "AudioPlayer.h"
 #include "Panels.h"
 #include "color/Color.h"
 #include "imgui_internal.h"
@@ -198,6 +200,56 @@ void drawProjectPanel(App& app, UiState& ui, bool* keepOpen) {
             projectEdit(app, [v](Comp& cc) { cc.project.projectDir = v; });
         }
         if (ImGui::IsItemHovered()) ImGui::SetTooltip("Relative file paths in Read and Write nodes resolve against this folder.");
+    }
+
+    ImGui::SeparatorText("audio");
+    {
+        label("audio file");
+        static std::string buf;
+        if (ImGui::GetActiveID() != ImGui::GetID("##audio")) buf = c.project.audioFile;
+        char tmp[1024];
+        std::strncpy(tmp, buf.c_str(), sizeof(tmp) - 1);
+        tmp[sizeof(tmp) - 1] = 0;
+        ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x);
+        ImGui::InputTextWithHint("##audio", "(none) a .wav / .aif / .mp3 / .flac, or a movie with sound", tmp, sizeof(tmp));
+        buf = tmp;
+        if (ImGui::IsItemDeactivatedAfterEdit()) {
+            std::string v = buf;
+            projectEdit(app, [v](Comp& cc) { cc.project.audioFile = v; });
+        }
+        if (ImGui::IsItemHovered())
+            ImGui::SetTooltip("The comp's sound track: drawn in the timeline, played with the viewer, and muxed into\n"
+                              "movie Writes that don't name an audio file of their own.");
+        label("starts at frame");
+        float st = (float)c.project.audioStart;
+        ImGui::SetNextItemWidth(90);
+        ImGui::InputFloat("##astart", &st, 0, 0, "%g");
+        if (ImGui::IsItemDeactivatedAfterEdit()) projectEdit(app, [st](Comp& cc) { cc.project.audioStart = st; });
+        ImGui::SameLine(260);
+        ImGui::TextUnformatted("gain dB");
+        ImGui::SameLine();
+        float g = (float)c.project.audioGainDb;
+        ImGui::SetNextItemWidth(70);
+        ImGui::InputFloat("##again", &g, 0, 0, "%.1f");
+        if (ImGui::IsItemDeactivatedAfterEdit()) projectEdit(app, [g](Comp& cc) { cc.project.audioGainDb = std::clamp(g, -60.0f, 24.0f); });
+        ImGui::SameLine();
+        bool mute = c.project.audioMute;
+        if (ImGui::Checkbox("mute", &mute)) projectEdit(app, [mute](Comp& cc) { cc.project.audioMute = mute; });
+        if (!c.project.audioFile.empty()) {
+            label("");
+            AudioPlayer& ap = audioPlayer();
+            const std::string err = ap.error();
+            if (ap.loading()) {
+                ImGui::TextDisabled("reading...");
+            } else if (!err.empty()) {
+                ImGui::PushTextWrapPos(0);
+                ImGui::TextColored(ImVec4(1, 0.5f, 0.4f, 1), "%s", err.c_str());
+                ImGui::PopTextWrapPos();
+            } else if (auto t = ap.track()) {
+                const double s = t->audio->seconds();
+                ImGui::TextDisabled("%d:%05.2f, %.0f frames at %g fps", (int)(s / 60), std::fmod(s, 60.0), s * c.fps, c.fps);
+            }
+        }
     }
 
     ImGui::SeparatorText("color (OpenColorIO)");

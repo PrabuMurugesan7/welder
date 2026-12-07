@@ -2175,6 +2175,14 @@ void knobBody(Ctx& c, const KnobDef& k) {
             if (idx < k.options.size()) cur = k.options[idx];
         }
         std::vector<std::string> opts = k.options.empty() ? c.node->knobChoices(k.name) : k.options;
+        if (c.node->type == "Cryptomatte" && k.name == "layer") {
+            if (Node* in = c.node->input(0)) {
+                const auto info = c.app.nodeInfo(in->name);
+                for (const auto& layer : crypto::layerNames(info.channels, crypto::declaredLayers(info.metadata)))
+                    if (std::find(opts.begin(), opts.end(), layer) == opts.end()) opts.push_back(layer);
+            }
+            if (std::find(opts.begin(), opts.end(), cur) == opts.end()) opts.push_back(cur);
+        }
         if (((c.node->type == "ColorCorrect" || c.node->type=="Grade") && (k.name == "mask_channel" || k.name == "unpremult")) || (c.node->type == "Merge" && k.name == "mask_channel")) {
             opts = {"none", "R", "G", "B", "A"};
             const int input = k.name == "mask_channel" ? (c.node->type == "Merge"?2:1) : 0;
@@ -4307,7 +4315,7 @@ void drawKnobs(Ctx& c, const NodeDef& def, const std::string& tab) {
                 draw(codec=="h.264"?"h264_profile":"h265_profile","Codec Profile",130);
                 kit::rowLabel("Quality");const int q=(int)c.node->params.num("quality",c.frame,90);const std::string selected=q>=100?"Best":q>=90?"High":q>=65?"Medium":"Low";combo("##movieQuality",selected,80,{{"35","Low"},{"65","Medium"},{"90","High"},{"100","Best"}},[&](const std::string& v){set("quality",std::stoi(v));},[](const std::string&){return true;});
             }
-            draw("ycbcr_matrix",nullptr,75);draw("audio_file");draw("audio_offset",nullptr,72);draw("audio_units",nullptr,75,true);
+            draw("ycbcr_matrix",nullptr,75);draw("audio_file");if(c.node->params.str("audio_file").empty())draw("comp_audio");draw("audio_offset",nullptr,72);draw("audio_units",nullptr,75,true);
             if(ImGui::TreeNodeEx("Advanced",ImGuiTreeNodeFlags_NoTreePushOnOpen)){
                 ImGui::BeginDisabled(codec.rfind("dnx",0)!=0);draw("data_range",nullptr,100);ImGui::EndDisabled();draw("fast_start");draw("write_timecode",nullptr,0,true);
                 if(codec=="h.264" || codec=="h.265"){draw("encoder",nullptr,140);draw("rate_control",nullptr,90);if(c.node->params.str("rate_control","quality")=="bitrate")draw("bitrate");draw("encoder_speed",nullptr,90);draw("keyframes",nullptr,72);}
@@ -4989,6 +4997,9 @@ static void nodePanelBody(App& app, UiState& ui, Node* n, bool* keepOpen) {
         }
         if (n->type == "Cryptomatte") {
             ImGui::Separator();
+            bool preview = ui.viewer.cryptoPreviewNode == n->name;
+            if (ImGui::Checkbox("viewer preview", &preview)) ui.viewer.cryptoPreviewNode = preview ? n->name : "";
+            if (ImGui::IsItemHovered()) ImGui::SetTooltip("Display ID colours and selected mattes in the active viewer.\nView this node or its input; Q hides overlays. A/B compare must be off.\nThis does not change the node's rendered output.");
             modeButton("pick mattes", "crypto add", "Click objects in the viewer to add them (Ctrl+click removes). Esc stops.");
             ImGui::SameLine();
             modeButton("remove", "crypto remove", "Click objects in the viewer to take them out of the matte.");

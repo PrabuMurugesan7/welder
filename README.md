@@ -124,8 +124,9 @@ Optional libraries, each built static by a script and switched on with a CMake o
 | Library | Script | Option | Without it |
 |---|---|---|---|
 | OpenColorIO 2.5 | `tools/build_ocio.sh <src> <out> [--windows]` | `-DSTRATA_OCIO_DIR=<out>` | sRGB / linear only |
-| FFmpeg 7.1 (LGPL, no external codecs) | `tools/build_ffmpeg.sh <src> <out> [--windows] [<ocio-out for zlib>]` | `-DSTRATA_FFMPEG_DIR=<out>` | no movie files |
+| FFmpeg 7.1 (LGPL, no external codecs; with its audio decoders and resampler for the comp's sound track) | `tools/build_ffmpeg.sh <src> <out> [--windows] [<ocio-out for zlib>]` | `-DSTRATA_FFMPEG_DIR=<out>` | no movie files |
 | ncnn | `tools/build_ncnn.sh` | `-DSTRATA_NCNN_DIR=<out>` | no RIFE node |
+| OpenImageIO 3.1 (off by default; needs the OCIO build) | `tools/build_oiio.sh <src> <out> [--windows] <ocio-out>` | `-DSTRATA_OIIO_DIR=<out>` | Read opens only Welder's own formats |
 
 BlenderRender needs no library: it runs the Blender you have installed
 (4.2 or later), found automatically or set on the node or with `WELDER_BLENDER`.

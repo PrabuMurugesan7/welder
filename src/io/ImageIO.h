@@ -5,6 +5,7 @@
 //   .tif .tiff                   -> 8 / 16-bit integer, 16 / 32-bit float (RasterIO)
 //   .hdr                         -> float, linear
 //   .psd .psb                    -> read only: the composite and every layer as channels (PsdIO.h)
+//   anything else OpenImageIO reads, when built in (-DSTRATA_OIIO_DIR; OiioIO.h)
 // Integer files go through `decode` / `encode` (an OCIO conversion) or sRGB;
 // float files (EXR, HDR, float TIFF) are left as they are.
 #pragma once
@@ -48,7 +49,8 @@ struct WriteOptions {
 ExrFile readImage(const std::string& path, const ReadOptions& o = {});
 void writeImage(const std::string& path, const Image& img, const Format& fmt, const WriteOptions& o = {});
 
-bool isSupportedImagePath(const std::string& path);
+bool isSupportedImagePath(const std::string& path);  // Welder's own formats (read and write)
+bool isReadableImagePath(const std::string& path);   // ...and what OpenImageIO reads, when built in (src/io/OiioIO.h)
 // Whether writing `path` stores float (scene-linear) samples, so no display encode applies.
 bool writesFloat(const std::string& path, const WriteOptions& o);
 int defaultBitDepth(const std::string& path);

@@ -43,6 +43,12 @@ if [ -f "$FFMPEG_WIN/lib/libavcodec.a" ] || [ -f "$FFMPEG_WIN/lib/libavcodec.dll
 else
   echo "(FFmpeg for Windows not found in $FFMPEG_WIN: tools/build_ffmpeg.sh <src> $FFMPEG_WIN --windows <ocio-win>; no movies)"
 fi
+# Optional, off unless set: OIIO_WIN=<OpenImageIO built with tools/build_oiio.sh ... --windows <ocio-win>>
+# (a Read then opens through OpenImageIO the formats Welder's own readers don't)
+if [ -n "${OIIO_WIN:-}" ]; then
+  [ -f "$OIIO_WIN/lib/libOpenImageIO.a" ] || { echo "OIIO_WIN=$OIIO_WIN has no OpenImageIO (tools/build_oiio.sh)"; exit 1; }
+  NCNN_ARGS+=(-DSTRATA_OIIO_DIR="$(cd "$OIIO_WIN" && pwd)")
+fi
 cmake -S "$ROOT" -B "$BUILD" -G Ninja -DCMAKE_BUILD_TYPE=Release \
       -DCMAKE_TOOLCHAIN_FILE="$ROOT/cmake/mingw-w64-x86_64.cmake" "${NCNN_ARGS[@]}"
 cmake --build "$BUILD"
@@ -79,7 +85,7 @@ if [ -d "$NCNN_WIN/lib" ] && [ -f "$NCNN_WIN/lib/cmake/ncnn/ncnnConfig.cmake" ];
 fi
 mkdir -p "$STAGE/bin/fonts" && cp "$ROOT/third_party/fonts/"Roboto-*.ttf "$ROOT/third_party/fonts/LICENSE-Roboto.txt" "$STAGE/bin/fonts/"
 [ -d "$BUILD/ofx-test-plugins" ] && cp -r "$BUILD/ofx-test-plugins" "$STAGE/ofx-test-plugins" && rm -rf "$STAGE/ofx-test-plugins/.glstub"
-cp "$ROOT/tools/nk2strata.py" "$STAGE/tools/"
+cp "$ROOT/tools/nk2strata.py" "$ROOT/tools/nk_compare.py" "$STAGE/tools/"
 cp -r "$ROOT/tools/python" "$STAGE/tools/"   # the welder module for scripts (welder python)
 # Python for the .nk importer (File > Import, pasting nodes copied in another .nk app)
 PYTHON_WIN="${PYTHON_WIN:-$ROOT/../deps/python-win}"

@@ -6,6 +6,7 @@
 //   welder nk     <comp.weld> [-o shot.nk]       (a .nk script)
 //   welder python <script.py> [--comp shot.weld] [--python exe] [script args...] [-- more script args]
 //   welder mcp    [--headless] [--comp shot.weld] [--http port]   (an MCP server: core/Mcp.h)
+//   welder compare <test> <reference> [-f frames] [--tolerance t] [--fail-percent p] [--diff d.####.exr] [--json r.json]
 //   strata types
 //   strata ofx-list [plugin paths...]
 #include <chrono>
@@ -30,6 +31,7 @@
 #include "../core/Mcp.h"
 #include "../core/NkExport.h"
 #include "../core/ScriptApi.h"
+#include "../io/Compare.h"
 #include "../io/ImageIO.h"
 #include "../ofx/OfxHost.h"
 
@@ -51,6 +53,8 @@ void usage() {
                  "  welder stress [--size 4096x2160] [--layers 6] [--frames 10] [--minutes N] [--plates seq.####.exr]   (stability test)\n"
                  "  welder python <script.py> [--comp shot.weld] [--python exe] [script args...]\n"
                  "  welder mcp    [--headless] [--comp shot.weld] [--http port]   (MCP server for AI clients, docs/MCP.md)\n"
+                 "  welder compare <test> <reference> [-f 1001-1100] [--tolerance 0.002] [--fail-percent 0] [--channels R,G,B,A]\n"
+                 "                 [--diff diff.####.exr] [--json report.json] [-q]   (image / sequence regression check: docs/NK_COMPARE.md)\n"
                  "  welder types\n"
                  "  welder ofx-list [dir ...]   (also searches $OFX_PLUGIN_PATH)\n";
 }
@@ -476,6 +480,91 @@ int cmdInfo(const Args& a) {
     return 0;
 }
 
+// compare: a render against reference frames (tools/nk_compare.py drives it for .nk imports).
+// Exit code 0: every frame within tolerance; 1: some differ; 2: a file couldn't be read / bad arguments.
+int cmdCompare(int argc, char** argv) {
+    std::vector<std::string> pos;
+    compare::Options o;
+    std::string frames, diff, report;
+    bool quiet = false;
+    for (int i = 2; i < argc; ++i) {
+        const std::string s = argv[i];
+        auto next = [&]() -> std::string {
+            if (i + 1 >= argc) throw std::runtime_error("missing value for " + s);
+            return argv[++i];
+        };
+        if (s == "-f" || s == "--frames") frames = next();
+        else if (s == "--tolerance") o.tolerance = std::stod(next());
+        else if (s == "--fail-percent") o.failPercent = std::stod(next());
+        else if (s == "--channels") o.channels = split(next(), ',');
+        else if (s == "--diff") diff = next();
+        else if (s == "--json") report = next();
+        else if (s == "-q" || s == "--quiet") quiet = true;
+        else pos.push_back(s);
+    }
+    if (pos.size() != 2) { usage(); return 2; }
+    std::vector<double> list;
+    if (!frames.empty()) {
+        std::string err;
+        if (!parseFrameList(frames, list, &err)) { std::cerr << "bad frame list: " << err << "\n"; return 2; }
+    } else {
+        if (compare::framePath(pos[0], 1) != pos[0] || compare::framePath(pos[1], 1) != pos[1]) {
+            std::cerr << "sequence paths need -f (the frames to compare)\n";
+            return 2;
+        }
+        list.push_back(0);
+    }
+    json out;
+    out["test"] = pos[0];
+    out["reference"] = pos[1];
+    out["tolerance"] = o.tolerance;
+    out["fail_percent"] = o.failPercent;
+    out["frames"] = json::array();
+    int failed = 0, unreadable = 0;
+    ReadOptions raw;
+    raw.raw = true;  // compare the values as stored (scene-linear EXR; code values in integer files)
+    for (double f : list) {
+        const long fr = std::lround(f);
+        const std::string tp = frames.empty() ? pos[0] : compare::framePath(pos[0], fr);
+        const std::string rp = frames.empty() ? pos[1] : compare::framePath(pos[1], fr);
+        json fj = {{"frame", fr}, {"test", tp}, {"reference", rp}};
+        compare::Result r;
+        try {
+            const ExrFile a = readImage(tp, raw), b = readImage(rp, raw);
+            r = compare::images(a, b, o, diff.empty() ? "" : compare::framePath(diff, fr));
+            fj.update(r.toJson());
+        } catch (const std::exception& e) {
+            ++unreadable;
+            fj["pass"] = false;
+            fj["error"] = e.what();
+            if (!quiet) std::printf("frame %-6ld ERROR  %s\n", fr, e.what());
+            out["frames"].push_back(fj);
+            continue;
+        }
+        if (!r.pass) ++failed;
+        if (!quiet || !r.pass) {
+            std::printf("frame %-6ld %s  max %.6g", fr, r.pass ? "ok  " : "FAIL", r.maxError);
+            if (r.maxError > 0) std::printf(" (%s at %d,%d)", r.worstChannel.c_str(), r.worstX, r.worstY);
+            std::printf("  over %.4g: %.3f%%", o.tolerance, r.overPercent);
+            for (const auto& [name, st] : r.channels) std::printf("  %s %.1fdB", name.c_str(), st.psnr);
+            if (!r.problem.empty()) std::printf("  [%s]", r.problem.c_str());
+            std::printf("\n");
+        }
+        out["frames"].push_back(fj);
+    }
+    out["pass"] = failed == 0 && unreadable == 0;
+    out["failed"] = failed;
+    out["unreadable"] = unreadable;
+    if (!report.empty()) {
+        std::ofstream f(report);
+        if (!f) { std::cerr << "cannot write " << report << "\n"; return 2; }
+        f << out.dump(2) << "\n";
+    }
+    std::printf("%s: %zu frame(s), %d differ, %d unreadable\n", out["pass"].get<bool>() ? "PASS" : "FAIL", list.size(), failed,
+                unreadable);
+    return unreadable ? 2 : failed ? 1 : 0;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -493,6 +582,7 @@ int main(int argc, char** argv) {
         if (cmd == "python") return cmdPython(argc, argv);  // (its arguments are the script's)
         if (cmd == "mcp") return cmdMcp(argc, argv);
         if (cmd == "stress") return stress::run(argc, argv, 2);
+        if (cmd == "compare") return cmdCompare(argc, argv);
         Args a = parseArgs(argc, argv, 2);
         if (!a.pathMappings.empty()) {
             std::ifstream mappings(a.pathMappings);

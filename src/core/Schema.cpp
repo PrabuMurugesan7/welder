@@ -246,7 +246,7 @@ std::vector<NodeDef> build() {
                   B("dpx_fill","fill",true),B("dpx_big_endian","big endian",true),
                   Width(C("dpx_transfer","transfer","auto",{"auto","user defined","printing density","linear","logarithmic","unspecified video","SMPTE 274M","ITU-R 709","ITU-R 601"}),165),
                   F("fps","FPS",24,0,120),Width(C("ycbcr_matrix","YCbCr Matrix","auto",{"auto","rec601","rec709","rec2020"}),75),
-                  File("audio_file","Audio File"),F("audio_offset","Audio Offset",0,-10000,10000),
+                  File("audio_file","Audio File"),B("comp_audio","Comp Audio",true),F("audio_offset","Audio Offset",0,-10000,10000),
                   Width(C("audio_units","Units","seconds",{"seconds","frames"}),75),
                   Width(C("data_range","Data Range","video",{"video","full"}),100),B("fast_start","Fast Start",true),B("write_timecode","Write Timecode",true),
                   S("before_render","Before Render",""),S("before_frame","Before Each Frame",""),S("after_frame","After Each Frame",""),S("after_render","After Render",""),S("render_progress","Render Progress",""),

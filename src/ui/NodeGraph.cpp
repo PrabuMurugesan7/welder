@@ -711,7 +711,7 @@ static void graphImportFiles(App& app, UiState& ui, const std::vector<std::strin
             return;
         }
         const std::string e = ext(p);
-        if (isSupportedImagePath(p) || movie::isMoviePath(p)) {
+        if (isReadableImagePath(p) || movie::isMoviePath(p)) {
             std::string pat = sequencePatternFor(p);
             if (seen.insert(pat).second) make.push_back({"Read", {{"file", pat}}});
         } else if (depth > 0) {
@@ -925,7 +925,7 @@ static bool graphPasteFootage(App& app, UiState& ui, const std::string& clip) {
         path = path.substr(1, path.size() - 2);
     namespace fs = std::filesystem;
     try {
-        const bool image = isSupportedImagePath(path);
+        const bool image = isReadableImagePath(path);
         const bool movie = movie::isMoviePath(path);
         path = app.comp->resolvePath(path);
         std::error_code ec;

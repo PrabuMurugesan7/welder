@@ -3,6 +3,7 @@
 // Name / Size / Modified (image sequences on one row: name_####.exr 1-100),
 // the path, "sequences" / "split seq" / a filter, Next / Open / Cancel, and a
 // preview of the selected image, sequence or movie with a frame scrubber.
+#include "../nodes/Cryptomatte.h"
 #include <algorithm>
 #include <cctype>
 #include <chrono>
@@ -218,7 +219,7 @@ struct PreviewImage {
 };
 
 bool previewable(const std::string& path) {
-    return movie::isMoviePath(path) || isSupportedImagePath(path);
+    return movie::isMoviePath(path) || isReadableImagePath(path);
 }
 
 PreviewImage loadPreview(std::string key, std::string file, int movieIndex) {
@@ -233,7 +234,7 @@ PreviewImage loadPreview(std::string key, std::string file, int movieIndex) {
         const bool linear = !movie::isMoviePath(file) && raster::isFloatFile(file);
         Box fb = f.format.width > 0 ? f.format.box() : f.image->bounds;
         const double s = std::min(1.0, 1024.0 / std::max(fb.width(), fb.height()));
-        std::shared_ptr<Image> im = s < 1.0 ? downsample(*f.image, s) : std::make_shared<Image>(*f.image);
+        std::shared_ptr<Image> im = s < 1.0 ? downsample(*f.image, s, crypto::declaredLayers(f.attributes)) : std::make_shared<Image>(*f.image);
         Box b = s < 1.0 ? Box((int)std::floor(fb.x1 * s), (int)std::floor(fb.y1 * s), (int)std::ceil(fb.x2 * s), (int)std::ceil(fb.y2 * s))
                         : fb;
         out.w = std::max(1, b.width());

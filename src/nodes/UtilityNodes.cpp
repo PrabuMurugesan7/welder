@@ -9,6 +9,7 @@
 
 #include "NodeUtils.h"
 #include "Cam3D.h"
+#include "../io/MovieIO.h"
 #include <optional>
 
 namespace strata {
@@ -143,38 +144,23 @@ public:
     int identityInput(double) override { return 0; }
     void render(RenderArgs&, Image&) override {}
     void init() override {
-        long tc = 0;
-        if (!parseTimecode(params.str("startcode", "01:00:00:00"), &tc))
-            throw RenderError(name + ": startcode must look like HH:MM:SS:FF, e.g. 01:00:00:00");
+        if (movie::addFrames(params.str("startcode", "01:00:00:00"), 0, rate(comp ? comp->firstFrame : 1)).empty())
+            throw RenderError(name + ": invalid start timecode for this frame rate");
     }
-    static bool parseTimecode(const std::string& s, long* frames, int rate = 0) {
-        int h = 0, m = 0, sec = 0, f = 0;
-        char a, b, c;
-        if (std::sscanf(s.c_str(), "%d%c%d%c%d%c%d", &h, &a, &m, &b, &sec, &c, &f) != 7) return false;
-        if (h < 0 || m < 0 || m > 59 || sec < 0 || sec > 59 || f < 0) return false;
-        if (rate > 0) *frames = ((long)h * 3600 + m * 60 + sec) * rate + f;
-        else *frames = 0;
-        return true;
-    }
-    int rate(double frame) const {
-        double fps = params.num("fps", frame, 0);
-        if (fps <= 0 && comp) fps = comp->fps;
-        return std::max(1, (int)std::lround(fps > 0 ? fps : 24));
+    double rate(double frame) const {
+        const double fps = params.num("fps", frame, 0);
+        return fps > 0 ? fps : (comp ? comp->fps : 24.0);
     }
     json metadata(double frame) override {
         json md = Node::metadata(frame);
         if (!md.is_object()) md = json::object();
-        const int r = rate(frame);
-        long start = 0;
-        if (!parseTimecode(params.str("startcode", "01:00:00:00"), &start, r)) return md;
         const double first = params.flag("use_frame", false) ? params.num("frame", frame, 1) : (comp ? comp->firstFrame : 1);
-        long t = start + (long)std::floor(frame - first + 0.5);
-        const long day = 24L * 3600 * r;
-        t = ((t % day) + day) % day;
-        char buf[32];
-        std::snprintf(buf, sizeof buf, "%02ld:%02ld:%02ld:%02ld", t / (3600L * r), (t / (60L * r)) % 60, (t / r) % 60, t % r);
-        md["timecode"] = buf;
-        md["fps"] = params.num("fps", frame, 0) > 0 ? params.num("fps", frame, 0) : (comp ? comp->fps : 24.0);
+        const double fps = rate(frame);
+        const auto tc = movie::addFrames(params.str("startcode", "01:00:00:00"), (long)std::floor(frame - first + 0.5), fps);
+        if (!tc.empty()) {
+            md["timecode"] = tc;
+            md["fps"] = fps;
+        }
         return md;
     }
 };
