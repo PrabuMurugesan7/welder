@@ -806,6 +806,12 @@ int main(int argc, char** argv) {
         auto fl = geo::lightOf(fill, 1);
         CHECK(fl && fl->type == geo::Light::Spot && near(fl->color.x, 4) && near(fl->cone, 40) && !fl->shadows);
         CHECK(near(geo::worldMatrix(fill, 2).translation().z, 4));
+        imp["frames"][0]["color"] = {1, 0, 0};
+        imp["frames"][1]["color"] = {0, 0, 1};
+        Node* animatedHue = c->addNode("Light", "animatedHue", geoexchange::lightNodeParams(imp), json::object());
+        auto redLight = geo::lightOf(animatedHue, 1), blueLight = geo::lightOf(animatedHue, 2);
+        CHECK(redLight && near(redLight->color.x, 4) && near(redLight->color.z, 0));
+        CHECK(blueLight && near(blueLight->color.x, 0) && near(blueLight->color.z, 4));
         // a camera from a file: keyed where it moves
         json cam = {{"name", "shotCam"}, {"near", 0.5}, {"far", 1000.0},
                     {"frames", json::array({{{"frame", 1}, {"t", {0, 0, 5}}, {"R", {1, 0, 0, 0, 1, 0, 0, 0, 1}}, {"focal", 35.0},

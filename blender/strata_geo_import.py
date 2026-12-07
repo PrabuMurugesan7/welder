@@ -98,8 +98,18 @@ def mesh_at(sc, objs):
             else:
                 me.calc_normals_split()
                 me.loops.foreach_get("normal", cn)
-            nm = np.linalg.inv(M[:3, :3]).T
-            n = cn.reshape(-1, 3)[loops].astype(np.float64) @ nm.T
+            try:
+                nm = np.linalg.inv(M[:3, :3]).T
+            except np.linalg.LinAlgError:
+                # A zero scale may hide an object for just this frame. Keep flat
+                # geometry when two axes survive, using its world-space face normals.
+                tri = p.reshape(-1, 3, 3)
+                face = np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0])
+                if not np.any(face):
+                    continue
+                n = np.repeat(face, 3, axis=0)
+            else:
+                n = cn.reshape(-1, 3)[loops].astype(np.float64) @ nm.T
             n /= np.maximum(np.linalg.norm(n, axis=1, keepdims=True), 1e-12)
             if me.uv_layers.active is not None:
                 uv = np.empty(len(me.loops) * 2, np.float32)

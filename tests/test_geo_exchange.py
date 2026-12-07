@@ -1,6 +1,6 @@
 """End-to-end checks of lights and 3D exchange (R11) through a real Blender. Skipped without one.
 
-    WELDER_BIN=build/welder python3 -m unittest tests/test_geo_exchange.py
+    WELDER_BIN=build/welder python3 -m unittest discover -s tests -p test_geo_exchange.py
     (STRATA_BLENDER=/path/to/blender when it isn't in the usual places)
 
 - WriteGeo exports an animated, textured scene with lights, a camera and an axis to .abc, .usda,
@@ -14,6 +14,7 @@ import glob
 import json
 import os
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -125,6 +126,56 @@ def light_comp(out, light):
 
 def run(args, **kw):
     return subprocess.run(args, capture_output=True, text=True, **kw)
+
+
+@unittest.skipUnless(BLENDER and os.path.isfile(BLENDER), "no Blender (set STRATA_BLENDER)")
+class ReadGeoScale(unittest.TestCase):
+    def test_zero_scale_preserves_other_objects(self):
+        mesh = """        int[] faceVertexCounts = [3]
+        int[] faceVertexIndices = [0,1,2]
+        point3f[] points = [(0,0,0),(1,0,0),(0,1,0)]"""
+        with tempfile.TemporaryDirectory() as out:
+            src = os.path.join(out, "scale.usda")
+            with open(src, "w") as f:
+                f.write("""#usda 1.0
+(
+    defaultPrim = "World"
+    upAxis = "Z"
+    metersPerUnit = 1
+    startTimeCode = 1
+    endTimeCode = 3
+    timeCodesPerSecond = 24
+)
+def Xform "World"
+{
+    def Mesh "Flat"
+    {
+%s
+        float3 xformOp:scale = (1,1,0)
+        uniform token[] xformOpOrder = ["xformOp:scale"]
+    }
+    def Mesh "Hidden"
+    {
+%s
+        float3 xformOp:scale.timeSamples = {
+            1: (1,1,1),
+            2: (0,0,0),
+            3: (1,1,1),
+        }
+        uniform token[] xformOpOrder = ["xformOp:scale"]
+    }
+}
+""" % (mesh, mesh))
+            script = os.path.join(ROOT, "blender", "strata_geo_import.py")
+            r = run([BLENDER, "-b", "--factory-startup", "-noaudio", "--python-exit-code", "1",
+                     "-P", script, "--", src, out], timeout=120)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            with open(os.path.join(out, "index.json")) as f:
+                index = json.load(f)
+            self.assertNotIn("error", index)
+            for frame, count in [("1", 2), ("2", 1), ("3", 2)]:
+                with open(os.path.join(out, index["frames"][frame]), "rb") as f:
+                    self.assertEqual(struct.unpack("<I", f.read(4))[0], count)
 
 
 @unittest.skipUnless(BLENDER and os.path.isfile(BLENDER), "no Blender (set STRATA_BLENDER)")

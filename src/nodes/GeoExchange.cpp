@@ -389,18 +389,19 @@ json lightNodeParams(const json& light) {
     p["light_type"] = type;
     const json& frames = light.contains("frames") ? light["frames"] : json::array();
     transformParams(frames, p);
-    // colour from the first frame; intensity keyed
-    std::vector<std::pair<double, double>> I;
-    json col = json::array({1.0, 1.0, 1.0, 1.0});
+    // Preserve animated hue independently of energy and the peak channel.
+    std::vector<std::pair<double, double>> I, rgb[3];
     for (auto& s : frames) {
         auto c = s.value("color", std::vector<double>{1, 1, 1});
         if (c.size() < 3) continue;
         const double e = s.value("energy", 0.0) / blenderUnits(t);
         const double m = std::max({c[0], c[1], c[2]});
-        if (I.empty() && m > 0) col = json::array({r6(c[0] / m), r6(c[1] / m), r6(c[2] / m), 1.0});
-        I.push_back({s.value("frame", 1.0), e * m});
+        const double f = s.value("frame", 1.0);
+        for (int i = 0; i < 3; ++i) rgb[i].push_back({f, m > 0 ? c[i] / m : 1.0});
+        I.push_back({f, e * m});
     }
-    p["color"] = col;
+    p["color"] = I.empty() ? json::array({1.0, 1.0, 1.0, 1.0})
+                           : json::array({curve(rgb[0]), curve(rgb[1]), curve(rgb[2]), 1.0});
     p["intensity"] = I.empty() ? json(1.0) : curve(I);
     if (light.contains("cone")) p["cone_angle"] = r6(light["cone"].get<double>());
     if (light.contains("penumbra")) p["penumbra"] = r6(light["penumbra"].get<double>());
