@@ -11,7 +11,6 @@
 #include <limits>
 
 #include "Panels.h"
-#include "core/NetPath.h"
 #include "PanelKit.h"
 #include "nodes/Track.h"
 #include "core/Expr.h"
@@ -2555,13 +2554,6 @@ void knobBody(Ctx& c, const KnobDef& k) {
         }
     } else if (k.type == Knob::File) {
         stringEdit(c, k, p.str(k.name), avail - 30);
-        if (!ImGui::IsItemActive()) {  // a path typed on a mapped drive: its network form
-            const std::string cur = p.str(k.name, ""), unc = netpath::maybeUnc(cur);
-            if (unc != cur) {
-                const std::string key = k.name;
-                change(c, key, [unc](json& j) { j = unc; });
-            }
-        }
         ImGui::SameLine();
         const auto folderPos=ImGui::GetCursorScreenPos();
         const bool pick=c.node->type=="Write"?ImGui::InvisibleButton("##browse",ImVec2(20,ImGui::GetFrameHeight())):ImGui::Button("...");
@@ -2583,7 +2575,7 @@ void knobBody(Ctx& c, const KnobDef& k) {
                                  app->checkpoint();
                                  app->edit([name, key, path](Comp& comp) {
                                      if (Node* n = comp.find(name)) {
-                                         n->params.data[key] = netpath::maybeUnc(path);
+                                         n->params.data[key] = path;
                                          n->paramsChanged();
                                      }
                                  });

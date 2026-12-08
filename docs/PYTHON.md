@@ -17,6 +17,17 @@ Welder's own. The script's exit code is `welder python`'s.
 Which Python runs the script: `--python <exe>`, else `$WELDER_PYTHON`, else the Python shipped
 beside Welder (Windows), else `python3` / `python` from `PATH`.
 
+## Windows builder package
+
+Build Welder.bat bundles a relocatable Windows x64 Python with requests and PySide6
+into both the build folder and dist/Welder. The first build downloads the runtime and
+wheels using the build machine's Python and pip. Subsequent builds reuse the verified
+bundle while the package requirements stay the same.
+
+Copy the whole dist/Welder folder to use it offline. Welder detects the bundled
+interpreter automatically when no interpreter override is set. The PySide6 tools
+open their own windows and can still use the welder module to control the editor.
+
 ## A first script
 
 ```python

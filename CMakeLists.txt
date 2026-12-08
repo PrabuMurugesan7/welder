@@ -141,6 +141,7 @@ add_library(strata_core STATIC
   src/nodes/Scene3D.cpp
   src/nodes/SceneImport.cpp
   src/nodes/GeoExchange.cpp
+  src/nodes/GeoImportFbx.cpp
   src/nodes/VanishCam.cpp
   third_party/ufbx/ufbx.c
   src/nodes/Scanline.cpp
@@ -272,6 +273,31 @@ ${GPU_LIST}    };
 else()
   target_sources(strata_core PRIVATE src/gpu/GpuStub.cpp)
   message(STATUS "GPU compute: off (no glslangValidator)")
+endif()
+
+# Optional native geometry readers. The SDK's CMake package supplies its headers and library.
+option(STRATA_ASSIMP "Native glTF import via Assimp" OFF)
+if(STRATA_ASSIMP)
+  find_package(assimp CONFIG REQUIRED)
+  target_sources(strata_core PRIVATE src/nodes/GeoImportAssimp.cpp)
+  target_link_libraries(strata_core PRIVATE assimp::assimp)
+  target_compile_definitions(strata_core PRIVATE STRATA_HAVE_ASSIMP=1)
+endif()
+
+option(STRATA_ALEMBIC "Native Alembic import" OFF)
+if(STRATA_ALEMBIC)
+  find_package(Alembic CONFIG REQUIRED)
+  target_sources(strata_core PRIVATE src/nodes/GeoImportAlembic.cpp)
+  target_link_libraries(strata_core PRIVATE Alembic::Alembic)
+  set_property(SOURCE src/nodes/GeoExchange.cpp APPEND PROPERTY COMPILE_DEFINITIONS STRATA_HAVE_ALEMBIC=1)
+endif()
+
+option(STRATA_OPENUSD "Native USD import" OFF)
+if(STRATA_OPENUSD)
+  find_package(pxr CONFIG REQUIRED)
+  target_sources(strata_core PRIVATE src/nodes/GeoImportUsd.cpp)
+  target_link_libraries(strata_core PRIVATE usdGeom usdLux)
+  set_property(SOURCE src/nodes/GeoExchange.cpp APPEND PROPERTY COMPILE_DEFINITIONS STRATA_HAVE_OPENUSD=1)
 endif()
 
 # ---------------------------------------------------------------- OpenColorIO (colour management)

@@ -15,7 +15,6 @@
 #include "McpService.h"
 #include "ScriptRunner.h"
 #include "core/Mcp.h"
-#include "core/NetPath.h"
 #include "PanelKit.h"
 #include "core/CacheDir.h"
 #include "core/Brand.h"
@@ -433,14 +432,6 @@ void drawMenuBar(App& app, UiState& ui) {
             ImGui::EndMenu();
         }
         if (ImGui::MenuItem("Import .nk Script...")) doImport(app, ui);
-        if (ImGui::MenuItem("Convert network drive paths to UNC")) {
-            app.checkpoint();
-            app.edit([&app](Comp& c) {
-                const int n = netpath::convertComp(c);
-                app.message(n ? "converted " + std::to_string(n) + " path(s) to their network (UNC) form"
-                              : "no paths on mapped network drives to convert");
-            });
-        }
         if (ImGui::MenuItem("Export .nk Script...")) doExportNk(app, ui);
         ImGui::Separator();
         if (ImGui::MenuItem("Save", "Ctrl+S")) doSave(app, ui);

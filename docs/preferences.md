@@ -10,7 +10,7 @@ The dialog follows the supplied reference layout: a compact category tree, squar
 - **Cancel**, Escape, and the close button discard the draft.
 - **Restore Defaults** resets the draft; it only changes saved settings after OK.
 - Font and color changes apply in the editor; UI scaling and startup settings apply on the next launch.
-- Existing settings such as cache location, Python, MCP, update checks, network paths, and graph interaction remain available. Opening Preferences does not change them.
+- Existing settings such as cache location, Python, MCP, update checks, path substitutions, and graph interaction remain available. Opening Preferences does not change them.
 
 ## Connected controls
 

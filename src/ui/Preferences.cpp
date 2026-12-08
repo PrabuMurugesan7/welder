@@ -563,7 +563,6 @@ void page(Form &f, const std::string &p) {
         f.check("fixed_frame_width", "assume fixed width frame numbers in file sequences");
         f.check("alembic_all_in_one", "always load abc files as all-in-one", false, false,
                 "Alembic loading is not compiled into this build");
-        f.check("unc_paths", "Use network paths for mapped drives");
         f.check("ask_match_project", "Offer to match the project to the first Read");
     } else if (p == "Nodes") {
         f.label = 120;

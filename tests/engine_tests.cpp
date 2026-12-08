@@ -6013,33 +6013,7 @@ Connections:  {
             for (const char* ch : {"R", "G", "B", "A"}) CHECK_NEAR(px(image, 1, 1, ch), px(viewer, 1, 1, ch), 1e-5);
         }
     });
-    test("Network drives: mapped drive letters to UNC paths", [] {
-        auto saved = netpath::resolver();
-        netpath::resolver() = [](char d) -> std::string {
-            if (d == 'S' || d == 's') return "\\\\server\\share";
-            if (d == 'T') return "\\\\farm\\renders\\";  // (a trailing separator)
-            return "";                                     // C: is local
-        };
-        CHECK(netpath::toUnc("S:\\shots\\sh010\\plate.####.exr") == "\\\\server\\share\\shots\\sh010\\plate.####.exr");
-        CHECK(netpath::toUnc("s:/shots/a.exr") == "//server/share/shots/a.exr");
-        CHECK(netpath::toUnc("T:\\out\\x.mov") == "\\\\farm\\renders\\out\\x.mov");
-        CHECK(netpath::toUnc("S:") == "\\\\server\\share\\");
-        CHECK(netpath::toUnc("C:\\local\\a.exr") == "C:\\local\\a.exr");
-        CHECK(netpath::toUnc("\\\\server\\share\\a.exr") == "\\\\server\\share\\a.exr");
-        CHECK(netpath::toUnc("/mnt/shots/a.exr") == "/mnt/shots/a.exr");
-        CHECK(netpath::toUnc("Sx:/no") == "Sx:/no");
-        auto c = comp(json::array({{{"name", "R"}, {"type", "Read"}, {"params", {{"file", "S:\\shots\\a.%04d.exr"}}}},
-                                   {{"name", "W"}, {"type", "Write"}, {"inputs", {"R"}}, {"params", {{"file", "C:\\out\\b.exr"}}}}}));
-        c->project.projectDir = "S:\\proj";
-        CHECK(netpath::convertComp(*c) == 2);
-        CHECK(c->find("R")->params.str("file") == "\\\\server\\share\\shots\\a.%04d.exr");
-        CHECK(c->find("W")->params.str("file") == "C:\\out\\b.exr");
-        CHECK(c->project.projectDir == "\\\\server\\share\\proj");
-        netpath::enabled() = false;
-        CHECK(netpath::maybeUnc("S:\\a") == "S:\\a");
-        netpath::enabled() = true;
-        CHECK(netpath::maybeUnc("S:\\a") == "\\\\server\\share\\a");
-        netpath::resolver() = saved;
+    test("Windows drive-letter and UNC paths stay absolute", [] {
         // a UNC path is a full path: never put under the project folder (MinGW's filesystem says it isn't absolute)
         {
             auto c = comp(json::array());

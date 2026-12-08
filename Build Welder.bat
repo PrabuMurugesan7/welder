@@ -27,6 +27,9 @@ if not exist "%BUILD%\CMakeCache.txt" (
 "%CMAKE%" --build "%BUILD%" --parallel 8 --target welder_ui welder welder_manual
 if errorlevel 1 goto :failed
 
+python.exe "%SOURCE%\tools\windows\bundle_pipeline_python.py" "%BUILD%" "%PACKAGE%"
+if errorlevel 1 goto :failed
+
 call :copyScriptTools "%BUILD%\tools"
 if errorlevel 1 goto :failed
 call :copyScriptTools "%PACKAGE%\tools"

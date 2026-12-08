@@ -427,8 +427,8 @@ worker started by hand reads the model folders Welder uses from
   plates for CorridorKey beyond that: linearise them first, as the working space does.
 * **key folder** (for network rendering and handing comps between artists): the key
   lives in this machine's ML cache, which render nodes and other machines can't see.
-  Pick a folder they can all reach (the **...** button; a mapped drive is stored as
-  its `\\server\share` path) and each finished key is saved there by itself (**save
+  Pick a folder they can all reach (the **...** button). A UNC path such as
+  `\\server\share` works across machines with different drive mappings. Each finished key is saved there by itself (**save
   when keyed**), or press **Save Key to Folder** for a key you already have: half-float
   EXRs (`key.#####.exr`, straight RGBA, linear) and a `manifest.json` naming the key
   they're from. A machine without the key in its cache reads it from the folder; one
