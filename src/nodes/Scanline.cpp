@@ -17,6 +17,7 @@
 #include <atomic>
 #include <cmath>
 #include <map>
+#include <tuple>
 
 #include "../core/Comp.h"
 #include "../core/Deep.h"
@@ -42,8 +43,12 @@ struct Tex {
     int W = 0, H = 0;  // texel space size (the image format at render scale)
     int ox = 0, oy = 0;  // level-0 origin in image pixels (the dod corner)
 
-    void fetch(int L, int x, int y, float* o) const {
+    void fetch(int L, int x, int y, float* o, bool wrap = false) const {
         const Level& lv = levels[L];
+        // around a closed surface (a sphere's u = 1 meets u = 0): the texels past the right edge are
+        // the left edge's, not transparent (which drew a thin dark seam, #125). Only a texture as
+        // wide as the format: one with a bbox of its own stops at its edges.
+        if (wrap && ox == 0 && levels[0].w == W && lv.w > 0) x = ((x % lv.w) + lv.w) % lv.w;
         if (x < 0 || y < 0 || x >= lv.w || y >= lv.h) {
             o[0] = o[1] = o[2] = o[3] = 0;
             return;
@@ -55,16 +60,16 @@ struct Tex {
         o[3] = p[3];
     }
     // bilinear at image pixel position (x, y) on level L (positions in level-0 pixels)
-    void bilinear(int L, double x, double y, float* o) const {
+    void bilinear(int L, double x, double y, float* o, bool wrap = false) const {
         const double s = 1.0 / (1 << L);
         double lx = (x - ox) * s - 0.5, ly = (y - oy) * s - 0.5;
         int x0 = (int)std::floor(lx), y0 = (int)std::floor(ly);
         float fx = (float)(lx - x0), fy = (float)(ly - y0);
         float a[4], b[4], c[4], d[4];
-        fetch(L, x0, y0, a);
-        fetch(L, x0 + 1, y0, b);
-        fetch(L, x0, y0 + 1, c);
-        fetch(L, x0 + 1, y0 + 1, d);
+        fetch(L, x0, y0, a, wrap);
+        fetch(L, x0 + 1, y0, b, wrap);
+        fetch(L, x0, y0 + 1, c, wrap);
+        fetch(L, x0 + 1, y0 + 1, d, wrap);
         for (int k = 0; k < 4; ++k) {
             float t = a[k] + (b[k] - a[k]) * fx, u = c[k] + (d[k] - c[k]) * fx;
             o[k] = t + (u - t) * fy;
@@ -73,50 +78,50 @@ struct Tex {
     // Over a footprint given by how the lookup moves for a pixel step in x (ax, ay) and in y (bx, by),
     // in level-0 pixels: up to 8 lookups spread along the long axis, at the mip level of the short one
     // (anisotropic; one lookup when the footprint is round).
-    void sampleFootprint(double x, double y, double ax, double ay, double bx, double by, int mode, float* o) const {
+    void sampleFootprint(double x, double y, double ax, double ay, double bx, double by, int mode, float* o, bool wrap = false) const {
         const double la = std::hypot(ax, ay), lb = std::hypot(bx, by);
         const double major = std::max(la, lb), minor = std::max(1e-9, std::min(la, lb));
         if (mode != 2 || major <= 1.0) {
-            sample(x, y, 0, mode, o);
+            sample(x, y, 0, mode, o, wrap);
             return;
         }
         const int N = std::clamp((int)std::ceil(major / minor), 1, 8);
         const double lod = std::max(0.0, std::log2(std::max(1.0, major / N)) - 0.5);  // a touch sharper than the box mips
         const double dx = la >= lb ? ax : bx, dy = la >= lb ? ay : by;
         if (N == 1) {
-            sample(x, y, lod, mode, o);
+            sample(x, y, lod, mode, o, wrap);
             return;
         }
         o[0] = o[1] = o[2] = o[3] = 0;
         float p[4];
         for (int i = 0; i < N; ++i) {
             const double f = (i + 0.5) / N - 0.5;
-            sample(x + dx * f, y + dy * f, lod, mode, p);
+            sample(x + dx * f, y + dy * f, lod, mode, p, wrap);
             for (int k = 0; k < 4; ++k) o[k] += p[k];
         }
         for (int k = 0; k < 4; ++k) o[k] /= N;
     }
-    void sample(double x, double y, double lod, int mode, float* o) const {
+    void sample(double x, double y, double lod, int mode, float* o, bool wrap = false) const {
         if (levels.empty()) {
             o[0] = o[1] = o[2] = o[3] = 0;
             return;
         }
         if (mode == 0) {  // impulse
-            fetch(0, (int)std::floor(x - ox), (int)std::floor(y - oy), o);
+            fetch(0, (int)std::floor(x - ox), (int)std::floor(y - oy), o, wrap);
             return;
         }
         if (mode == 1 || lod <= 0) {
-            bilinear(0, x, y, o);
+            bilinear(0, x, y, o, wrap);
             return;
         }
         int maxL = (int)levels.size() - 1;
         lod = std::min(lod, (double)maxL);
         int L0 = (int)std::floor(lod);
         float t = (float)(lod - L0);
-        bilinear(L0, x, y, o);
+        bilinear(L0, x, y, o, wrap);
         if (t > 1e-3 && L0 < maxL) {
             float p[4];
-            bilinear(L0 + 1, x, y, p);
+            bilinear(L0 + 1, x, y, p, wrap);
             for (int k = 0; k < 4; ++k) o[k] += (p[k] - o[k]) * t;
         }
     }
@@ -185,6 +190,9 @@ struct MatR {
     cam3d::Camera cam;   // projection
     double pw = 0, ph = 0;  // projector image size (render scale)
     bool crop = true;
+    bool wrapU = false;  // the mesh closes around u (Mesh::wrapU)
+    Node* texImg = nullptr;  // a Texture's image, read after the triangles: only the part they show (#125)
+    double u0 = 1e300, u1 = -1e300, v0 = 1e300, v1 = -1e300;  // the uv range the triangles on screen cover
 };
 
 struct Prepared {
@@ -481,7 +489,7 @@ private:
             // exact derivatives of u = U / Z (and v) in screen space, in texels
             double dudx = (t.u[0] - u * t.z[0]) * iz * m.tex->W, dudy = (t.u[1] - u * t.z[1]) * iz * m.tex->W;
             double dvdx = (t.v[0] - v * t.z[0]) * iz * m.tex->H, dvdy = (t.v[1] - v * t.z[1]) * iz * m.tex->H;
-            m.tex->sampleFootprint(u * m.tex->W, v * m.tex->H, dudx, dvdx, dudy, dvdy, fmode, c);
+            m.tex->sampleFootprint(u * m.tex->W, v * m.tex->H, dudx, dvdx, dudy, dvdy, fmode, c, m.wrapU);
             return;
         }
         // projection: world position -> projector image (and a pixel over, for the mip level)
@@ -531,16 +539,19 @@ private:
             sx = P->W * 0.5 + fp * q.x / -q.z;
             sy = P->H * 0.5 + fp * q.y / -q.z;
         };
-        std::map<std::pair<Node*, Node*>, int> matIndex;
+        std::map<std::tuple<Node*, Node*, bool>, int> matIndex;
         // Textures: one per image, shared between frames while the image doesn't change (a held
         // frame, a still), rendered on all threads. (Kept per frame they took ~180 MB each at 4K,
         // for every cached frame.)
-        auto texOf = [&](Node* img) -> std::shared_ptr<const Tex> {
+        // `part`: the texels needed (empty: all of the image)
+        auto texOf = [&](Node* img, Box part) -> std::shared_ptr<const Tex> {
             const double tf0 = texFrame;
             uint64_t key = hashCombine(e.hash(img, tf0), 0x7e7);
+            if (!part.empty()) key = hashCombine(key, hashBytes(&part, sizeof part, 0x9a27));
             return texCache_.get(key, [&]() -> std::shared_ptr<const Tex> {
                 Format tf = img->format(e, tf0);
                 Box b = tf.box().intersect(e.dod(img, tf0));
+                if (!part.empty()) b = b.intersect(part);
                 if (b.empty()) return std::make_shared<Tex>();
                 ImagePtr im = e.renderRegion(img, tf0, b);
                 return makeTex(*im, tf.width, tf.height);
@@ -554,7 +565,8 @@ private:
             if (e.cancelled()) throw RenderCancelled();
             const geo::Object* oN = withVectors && oi < objN.size() && objN[oi].node == o.node ? &objN[oi] : nullptr;
             const geo::Object* oP = withVectors && oi < objP.size() && objP[oi].node == o.node ? &objP[oi] : nullptr;
-            auto key = std::make_pair(o.mat.owner, o.mat.image);
+            const bool wrapU = o.mat.kind == geo::Material::Texture && o.mesh && o.mesh->wrapU;
+            auto key = std::make_tuple(o.mat.owner, o.mat.image, wrapU);
             int mi;
             auto it = matIndex.find(key);
             if (it != matIndex.end()) {
@@ -562,7 +574,9 @@ private:
             } else {
                 MatR m;
                 m.kind = o.mat.kind;
-                if (o.mat.image) m.tex = texOf(o.mat.image);
+                m.wrapU = wrapU;
+                if (o.mat.image && m.kind == geo::Material::Texture) m.texImg = o.mat.image;  // (read below)
+                else if (o.mat.image) m.tex = texOf(o.mat.image, Box());
                 if (m.kind == geo::Material::Projection) {
                     m.cam = o.mat.camera;
                     Format pf = o.mat.image->format(e, texFrame);
@@ -670,9 +684,39 @@ private:
                         plane(py[0] * s3[0]->iz, py[1] * s3[1]->iz, py[2] * s3[2]->iz, t.py);
                     } else
                         for (int q = 0; q < 3; ++q) t.nx[q] = t.ny[q] = t.px[q] = t.py[q] = 0;
+                    MatR& tm = P->mats[mi];
+                    if (tm.texImg)
+                        for (int q = 0; q < 3; ++q) {
+                            tm.u0 = std::min(tm.u0, s3[q]->v->u), tm.u1 = std::max(tm.u1, s3[q]->v->u);
+                            tm.v0 = std::min(tm.v0, s3[q]->v->v), tm.v1 = std::max(tm.v1, s3[q]->v->v);
+                        }
                     P->tris.push_back(t);
                 }
             }
+        }
+        // Textures: only the texels the triangles on screen use (a big lat-long on a sphere seen
+        // through a camera is mostly behind it: rendering all of it at full size took minutes, #125).
+        // Snapped to a coarse grid so a moving camera mostly reuses the texture.
+        for (MatR& m : P->mats) {
+            if (!m.texImg) continue;
+            if (m.u1 < m.u0) {  // nothing of it on screen
+                m.tex = std::make_shared<Tex>();
+                continue;
+            }
+            Box part;  // empty: the whole image
+            {
+                const Format tf = m.texImg->format(e, texFrame);
+                const double tw = tf.width, th = tf.height;
+                const double padU = 64.0 / std::max(1.0, tw), padV = 64.0 / std::max(1.0, th);
+                double a = m.u0 - padU, b = m.u1 + padU, c = m.v0 - padV, d = m.v1 + padV;
+                if (m.wrapU && (a <= 0 || b >= 1)) a = -1, b = 2;  // across the seam: it wraps, so all of it
+                const int g = 256;
+                auto lo = [&](double t, double size) { return (int)std::floor(t * size / g) * g; };
+                auto hi = [&](double t, double size) { return (int)std::ceil(t * size / g) * g; };
+                part = Box(lo(a, tw), lo(c, th), hi(b, tw), hi(d, th));
+                if (part.intersect(tf.box()) == tf.box()) part = Box();  // all of it anyway: share it with every frame
+            }
+            m.tex = texOf(m.texImg, part);
         }
         return P;
     }

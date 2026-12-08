@@ -201,7 +201,7 @@ public:
     std::optional<ExrHeader> peek(double frame, double scale) {
         auto ffo = fileFrame(frame);
         if (!ffo) return std::nullopt;
-        if (scale < 1.0 && !params.str("proxy", "").empty()) return std::nullopt;
+        if (scale < 1.0 && !params.str("proxy", "").empty() && params.str("proxy_use", "in proxy mode") != "never") return std::nullopt;
         const std::string p = path(*ffo);
         if (movie::isMoviePath(p)) return std::nullopt;
         std::string e = std::filesystem::path(p).extension().string();
@@ -248,7 +248,8 @@ public:
         int ff = *ffo;
         // proxy: a smaller file standing in when working below full size
         const std::string proxy = params.str("proxy", "");
-        const bool useProxy = scale < 1.0 && !proxy.empty();
+        // proxy_use "never": this Read always decodes the full file (scaled down in proxy mode)
+        const bool useProxy = scale < 1.0 && !proxy.empty() && params.str("proxy_use", "in proxy mode") != "never";
         std::string p = useProxy ? pathOf(proxy, ff) : path(ff);
         std::string ms = params.str("missing_frames", "error");
         {
@@ -790,10 +791,10 @@ public:
     void beginExecute(Engine& engine,double first,double last) override {
         checkCallbackPermission(engine);
         callbackEngine_=&engine;
-        session_=true;first_=first;last_=last;movie_.reset();callback("before_render",first,0,params.str("file"));
+        session_=true;first_=first;last_=last;movie_.reset();movie2_.reset();callback("before_render",first,0,params.str("file"));
     }
     void finishExecute(bool success) override {
-        session_=false;auto m=std::move(movie_);if(m)m->close();if(success)callback("after_render",last_,1,params.str("file"));
+        session_=false;auto m=std::move(movie_);auto m2=std::move(movie2_);if(m)m->close();if(m2)m2->close();if(success)callback("after_render",last_,1,params.str("file"));
     }
 
     // the classic file type: picking one sets the file's extension; typing a file
@@ -891,33 +892,55 @@ public:
                 o.timecodeFps = md.value("fps", comp->fps);
             }
         }
-        if (!o.raw) {
-            bool fl = writesFloat(p, o);
-            std::string cs = params.str("colorspace", "default");
+        // Several outputs from one render: the main file, then "also_write" (another file: an EXR
+        // sequence and a QuickTime, say), each in its own colour encoding.
+        const std::string also = params.str("also_write", "");
+        const std::string p2 = also.empty() ? "" : comp->resolvePath(expandFramePattern(also, mappedFrame));
+        const Image base = p2.empty() ? Image() : sel;
+        auto encodeFor = [&](const std::string& path, Image& im, WriteOptions& wo, const std::string& csKnob) {
+            if (wo.raw) return;
+            bool fl = writesFloat(path, wo);
+            std::string cs = params.str(csKnob, "default");
             std::string working = color::workingOf(comp);
             if(cs=="default"){
-                std::string ext=std::filesystem::path(p).extension().string();for(char& c:ext)c=(char)std::tolower((unsigned char)c);
-                cs=fl?working:movie::isMoviePath(p)?"Gamma2.2":ext==".dpx" || ext==".cin"?"Cineon":color::defaultIntegerSpace(comp);
-                if(ext==".dpx" && params.str("dpx_transfer","auto")=="auto")o.dpxTransfer=1;
+                std::string ext=std::filesystem::path(path).extension().string();for(char& c:ext)c=(char)std::tolower((unsigned char)c);
+                cs=fl?working:movie::isMoviePath(path)?"Gamma2.2":ext==".dpx" || ext==".cin"?"Cineon":color::defaultIntegerSpace(comp);
+                if(ext==".dpx" && params.str("dpx_transfer","auto")=="auto")wo.dpxTransfer=1;
             }
-            if(o.aces)cs="ACES2065-1";
+            if(wo.aces)cs="ACES2065-1";
             std::map<std::string,std::string> context;
             for(int i=1;i<=4;++i){const auto key=params.str("context_key"+std::to_string(i));if(!key.empty())context[key]=params.str("context_value"+std::to_string(i));}
             std::string err;
             auto t=color::convertWithContext(color::configOf(comp),working,cs,context,&err);
             if (!t) throw RenderError(name + ": " + err);
-            if (fl) color::apply(*t, sel, params.flag("premultiplied",false));
-            else o.encode = [t](float* rgb, long n, int stride) { t->apply(rgb, n, stride); };
+            if (fl) color::apply(*t, im, params.flag("premultiplied", false));
+            else wo.encode = [t](float* rgb, long n, int stride) { t->apply(rgb, n, stride); };
+        };
+        encodeFor(p, sel, o, "colorspace");
+        if (movie::isMoviePath(p)) writeMovie(p, sel, fmt, o, frame, movie_);
+        else writeImage(p, sel, fmt, o);
+        if (!p2.empty() && p2 != p) {
+            Image sel2 = base;
+            WriteOptions o2 = o;
+            o2.encode = nullptr;
+            // its own file options, as its section of the panel shows them (#166)
+            const std::string bd2 = params.str("also_bit_depth", "default");
+            o2.bitDepth = bd2 == "default" ? 0 : bd2 == "32 float" ? 32 : std::atoi(bd2.c_str());
+            o2.tiffCompression = params.str("also_tiff_compression", "zip");
+            o2.exrType = params.str("also_datatype", "half") == "float" ? ExrPixelType::Float : ExrPixelType::Half;
+            o2.compression = params.str("also_compression", "zip");
+            o2.dwaLevel = (float)params.num("also_dwa_level", frame, 45.0);
+            o2.exrBboxDataWindow = false;
+            encodeFor(p2, sel2, o2, "also_colorspace");
+            if (movie::isMoviePath(p2)) writeMovie(p2, sel2, fmt, o2, frame, movie2_, "also_");
+            else writeImage(p2, sel2, fmt, o2);
         }
-        if (movie::isMoviePath(p)) {
-            writeMovie(p,sel,fmt,o,frame);done();
-            return;
-        }
-        writeImage(p,sel,fmt,o);done();
+        done();
+        if (!session_ && (movie_ || movie2_)) finishExecute(true);  // a lone frame: a one-frame movie
     }
 
 private:
-    std::unique_ptr<movie::Writer> movie_;
+    std::unique_ptr<movie::Writer> movie_, movie2_;
     bool session_ = false;
     double first_=1,last_=1;
     Engine* callbackEngine_=nullptr;
@@ -953,18 +976,20 @@ private:
     }
     std::string lastType_, lastFile_;
 
-    void writeMovie(const std::string& p, const Image& sel, const Format& fmt, const WriteOptions& o, double frame) {
+    void writeMovie(const std::string& p, const Image& sel, const Format& fmt, const WriteOptions& o, double frame,
+                    std::unique_ptr<movie::Writer>& movie_, const std::string& pre = "") {
         bool alpha = sel.ch("A") >= 0;
         raster::Raster r = toRaster(sel, fmt, o, alpha, true);
         if (!movie_) {
             std::filesystem::path fp(p);
             if (fp.has_parent_path()) std::filesystem::create_directories(fp.parent_path());
             movie::WriterOptions mo;
-            mo.codec = params.str("codec", "prores 422 hq");
+            auto key = [&](const char* k) { return pre + k; };
+            mo.codec = params.str(key("codec"), "prores 422 hq");
             std::string extension=std::filesystem::path(p).extension().string();for(char& c:extension)c=(char)std::tolower((unsigned char)c);
-            if(params.str("file_type")=="mov" || (extension==".mp4" && mo.codec!="h.264" && mo.codec!="h.265" && mo.codec!="mpeg4"))mo.container="mov";
+            if((pre.empty() && params.str("file_type")=="mov") || (extension==".mp4" && mo.codec!="h.264" && mo.codec!="h.265" && mo.codec!="mpeg4"))mo.container="mov";
             mo.fps=params.num("fps",frame,comp->fps);if(mo.fps<=0)throw RenderError(name+": FPS must be greater than zero");
-            mo.colorTransfer=o.raw?"linear":params.str("colorspace","default");if(mo.colorTransfer=="default")mo.colorTransfer="Gamma2.2";
+            mo.colorTransfer=o.raw?"linear":params.str(key("colorspace"),"default");if(mo.colorTransfer=="default")mo.colorTransfer="Gamma2.2";
             mo.matrix=params.str("ycbcr_matrix","auto");mo.dataRange=params.str("data_range","video");mo.fastStart=params.flag("fast_start",true);
             mo.timecode=params.flag("write_timecode",true)?o.timecode:"";
             if(!params.str("audio_file").empty())mo.audioFile=comp->resolvePath(params.str("audio_file"));
@@ -974,8 +999,8 @@ private:
                 mo.audioFile=comp->resolvePath(comp->project.audioFile);
                 mo.audioOffset+=(comp->project.audioStart-frame)/std::max(1e-6,comp->fps);
             }
-            if(params.str("codec_family")=="Motion JPEG A")mo.codecTag="mjpa";
-            mo.quality = (int)params.num("quality", frame, 90);
+            if(pre.empty() && params.str("codec_family")=="Motion JPEG A")mo.codecTag="mjpa";
+            mo.quality = (int)params.num(key("quality"), frame, 90);
             mo.encoder = params.str("encoder", "auto");
             mo.rate = params.str("rate_control", "quality");
             mo.bitrate = params.num("bitrate", frame, 20);
@@ -990,7 +1015,6 @@ private:
             movie_.reset();
             throw;
         }
-        if (!session_) finishExecute(true);  // a lone frame: a one-frame movie
     }
 };
 

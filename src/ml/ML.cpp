@@ -3,6 +3,7 @@
 #include "../core/CacheDir.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cerrno>
 #include <chrono>
 #include <cmath>
@@ -477,10 +478,14 @@ std::string findModel(const std::string& id) {
         fs::path d = P(base) / P(id);
         if (!fs::is_directory(d, ec)) continue;
         if (fs::exists(d / ".complete", ec)) return S(d);
-        if (info.value("snapshot", false)) {  // a Hugging Face model folder: the one with config.json
-            if (fs::exists(d / "config.json", ec)) return S(d);
+        if (info.value("snapshot", false)) {  // a Hugging Face model folder: config.json, or a Diffusers index
+            auto marked = [&](const fs::path& x) {
+                return fs::exists(x / "config.json", ec) || fs::exists(x / "model_index.json", ec) ||
+                       fs::exists(x / "modular_model_index.json", ec);
+            };
+            if (marked(d)) return S(d);
             for (auto& e : fs::directory_iterator(d, ec))
-                if (e.is_directory(ec) && fs::exists(e.path() / "config.json", ec)) return S(e.path());
+                if (e.is_directory(ec) && marked(e.path())) return S(e.path());
             continue;
         }
         const json files = info.value("files", json::array());
@@ -603,6 +608,7 @@ WorkerInfo workerInfo() {
     if (j.contains("loop") && j["loop"].is_number()) w.loopAge = nowSeconds() - j["loop"].get<double>();
     if (j.contains("job") && j["job"].is_string()) w.job = j["job"];
     w.startedByWelder = j.value("started_by_welder", false);
+    if (j.contains("code") && j["code"].is_string()) w.code = j["code"];
     if (j.contains("packages")) w.packages = j["packages"];
     if (j.contains("tasks"))
         for (auto& t : j["tasks"])
@@ -610,7 +616,13 @@ WorkerInfo workerInfo() {
     return w;
 }
 
+// When this Welder last started a worker: one that is still loading hasn't written a heartbeat yet, so
+// without this a second press of Start (or Generate) started a second worker (#152). The worker also
+// refuses to run twice (worker.lock).
+static std::atomic<double> gLastLaunch{-1e9};
+
 bool launchWorker(std::string* err) {
+    if (nowSeconds() - gLastLaunch.load() < 60 && !workerInfo().online) return true;  // still starting
     std::string pkg = packageDir();
     if (pkg.empty()) {
         if (err) *err = "the ml folder (strata_ml_worker.py) is missing next to Welder";
@@ -625,6 +637,7 @@ bool launchWorker(std::string* err) {
     std::error_code ec;
     fs::create_directories(P(h), ec);
     writeModelDirs();
+    gLastLaunch = nowSeconds();
     std::string script = S(P(pkg) / "strata_ml_worker.py");
     std::string log = S(P(h) / "worker.log");
 #ifdef _WIN32
@@ -635,8 +648,14 @@ bool launchWorker(std::string* err) {
 #endif
 }
 
-void stopWorker() {
-    std::ofstream f(P(home()) / "stop");
+void stopWorker(bool cancelRunning) {
+    {
+        std::ofstream f(P(home()) / "stop");
+    }
+    if (!cancelRunning) return;
+    // the worker reads "stop" between jobs: cancel the one it's running so it gets there
+    const WorkerInfo w = workerInfo();
+    if (!w.job.empty()) cancelJob(w.job);
 }
 
 
@@ -702,6 +721,7 @@ JobStatus jobStatus(const std::string& key) {
         s.state = j.value("state", "");
         s.progress = j.value("progress", 0.0);
         s.message = j.value("message", "");
+        if (j.contains("time") && j["time"].is_number()) s.time = j["time"].get<double>();
         if (j.contains("detail") && j["detail"].is_object()) s.detail = j["detail"];
         return s;
     }
@@ -733,6 +753,27 @@ static bool outdatedFor(const WorkerInfo& w, const std::string& key) {
     json j = readJson(S(P(jobDir(key)) / "job.json"));
     std::string task = j.is_object() ? j.value("task", std::string()) : "";
     return !task.empty() && std::find(w.tasks.begin(), w.tasks.end(), task) == w.tasks.end();
+}
+
+// An idle worker running another Welder's ml folder (or one too old to say which): a Welder unzipped into
+// a new folder found the old one's worker still running and gave it its jobs, so fixes in the new
+// Python code never ran (an hf_xet crash kept showing its old, unhandled message).
+static bool otherCode(const WorkerInfo& w) {
+    if (!w.online || !w.job.empty()) return false;
+    const std::string mine = packageDir();
+    if (mine.empty()) return false;
+    if (w.code.empty()) return true;
+    std::error_code ec;
+    if (fs::equivalent(P(w.code), P(mine), ec)) return false;
+    if (!ec) return true;  // both exist and differ
+    auto norm = [](const std::string& s) {
+        std::string t = S(fs::weakly_canonical(P(s)));
+#ifdef _WIN32
+        std::transform(t.begin(), t.end(), t.begin(), [](unsigned char c) { return (char)std::tolower(c); });
+#endif
+        return t;
+    };
+    return norm(w.code) != norm(mine);
 }
 
 // End a worker process that has stopped answering (its heartbeat thread still runs, its main loop doesn't).
@@ -804,7 +845,13 @@ void releaseWorker() {
     }
     if (others) return;
     const WorkerInfo w = workerInfo();
-    if (w.online && w.startedByWelder) stopWorker();  // (one started by hand, e.g. on another machine, keeps running)
+    if (!w.online || !w.startedByWelder) return;  // (one started by hand, e.g. on another machine, keeps running)
+    stopWorker(true);
+    // a job holds the GPU until it ends: give it a few seconds to stop at its next check, then end the
+    // process, so nothing keeps working on the GPU after Welder has closed (#152)
+    for (int i = 0; i < 40 && workerInfo().online; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    const WorkerInfo after = workerInfo();
+    if (after.online && after.pid == w.pid) killWorkerProcess(w.pid);
 }
 
 bool ensureWorkerFor(const std::string& key, std::string* err) {
@@ -819,13 +866,25 @@ bool ensureWorkerFor(const std::string& key, std::string* err) {
     if (w.online && w.job.empty() && w.loopAge > 45 && now - lastLaunch > 60) {
         killWorkerProcess(w.pid);
         lastLaunch = now;
+        gLastLaunch = -1e9;
         return launchWorker(err);
     }
     if (w.online) {
-        if (outdatedFor(w, key) && now - lastStop > 10) {
+        static long long stoppedPid = 0;
+        const bool replace = outdatedFor(w, key) || otherCode(w);
+        if (replace && w.pid > 0 && w.pid == stoppedPid && now - lastStop > 8) {
+            killWorkerProcess(w.pid);  // asked to stop and still here: a worker too old to read "stop"
+            stoppedPid = 0;
+            lastLaunch = now;
+            gLastLaunch = -1e9;
+            return launchWorker(err);
+        }
+        if (replace && now - lastStop > 10) {
             stopWorker();
+            stoppedPid = w.pid;
             lastStop = now;
             lastLaunch = -1e9;  // relaunch as soon as it has gone
+            gLastLaunch = -1e9;
         }
         return true;
     }
@@ -835,8 +894,9 @@ bool ensureWorkerFor(const std::string& key, std::string* err) {
 }
 
 void queueJob(const std::string& key) {
-    // stop an outdated worker before queueing, or it takes the job and fails it as an unknown task
-    if (outdatedFor(workerInfo(), key)) {
+    // stop an outdated worker before queueing, or it takes the job and fails it as an unknown task (or
+    // runs it with another Welder's old code)
+    if (const WorkerInfo w = workerInfo(); outdatedFor(w, key) || otherCode(w)) {
         stopWorker();
         for (int i = 0; i < 40 && workerInfo().online; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(50));
     }
@@ -1240,6 +1300,22 @@ void rescanIfOld(bool force) {
             }
         }
     }
+    // FLUX models downloaded from ImageGen's Model card (#152): <ml home>/models/<id>, listed by their id
+    if (const json& reg = registry(); reg.contains("models") && reg["models"].is_object())
+        for (auto& [id, info] : reg["models"].items()) {
+            if (!info.is_object() || !info.value("imagegen", false)) continue;
+            const std::string where = findModel(id);
+            if (where.empty()) continue;
+            const fs::path idx = diffusersIndex(P(where));
+            if (idx.empty()) continue;
+            ModelFile m;
+            m.name = id;
+            m.path = where;
+            m.folder = true;
+            m.family = diffusersFamily(P(where), idx);
+            m.mtime = mtimeSeconds(idx);
+            ck.push_back(std::move(m));
+        }
     for (auto& r : d.loras) scanDir(r, false, 4, lo);
     // files in the checkpoints folders: text encoders and VAEs are parts, not checkpoints
     std::vector<ModelFile> keep;

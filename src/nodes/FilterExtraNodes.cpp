@@ -4,6 +4,8 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <memory>
+#include <mutex>
 #include <vector>
 
 #include "../core/Parallel.h"
@@ -443,6 +445,127 @@ void pushPull(std::vector<std::vector<float>>& planes, std::vector<float>& w, in
     w = L[0].a;
 }
 
+// The nearest of a set of seed pixels for every pixel of a W x H grid: its index (-1: no seed at all),
+// and the squared distance to it. Exact Euclidean (Felzenszwalb & Huttenlocher), columns then rows.
+void nearestSeed(const std::vector<uint8_t>& seed, int W, int H, std::vector<int>& idx, std::vector<float>* d2out = nullptr) {
+    const float INF = 1e20f;
+    std::vector<float> g((size_t)W * H, INF);  // squared distance down the column to its nearest seed
+    std::vector<int> gy((size_t)W * H, -1);    // that seed's row
+    parallelFor(W, 64, [&](long x0, long x1) {
+        for (int x = (int)x0; x < (int)x1; ++x) {
+            int last = -1;
+            for (int y = 0; y < H; ++y) {
+                if (seed[(size_t)y * W + x]) last = y;
+                if (last >= 0) g[(size_t)y * W + x] = (float)(y - last) * (y - last), gy[(size_t)y * W + x] = last;
+            }
+            last = -1;
+            for (int y = H - 1; y >= 0; --y) {
+                if (seed[(size_t)y * W + x]) last = y;
+                if (last >= 0 && (float)(last - y) * (last - y) < g[(size_t)y * W + x])
+                    g[(size_t)y * W + x] = (float)(last - y) * (last - y), gy[(size_t)y * W + x] = last;
+            }
+        }
+    });
+    idx.assign((size_t)W * H, -1);
+    if (d2out) d2out->assign((size_t)W * H, INF);
+    parallelFor(H, 16, [&](long y0, long y1) {
+        std::vector<int> v(W);
+        std::vector<float> z(W + 1);
+        for (int y = (int)y0; y < (int)y1; ++y) {
+            const float* f = &g[(size_t)y * W];
+            // the lower envelope of the parabolas (x - q)^2 + f(q), over the columns that reach a seed
+            int k = -1;
+            for (int q = 0; q < W; ++q) {
+                if (f[q] >= INF) continue;
+                while (k >= 0) {
+                    const int p = v[k];
+                    const float sx = ((f[q] + (float)q * q) - (f[p] + (float)p * p)) / (2.0f * (q - p));
+                    if (sx <= z[k]) --k;
+                    else {
+                        ++k;
+                        v[k] = q, z[k] = sx;
+                        break;
+                    }
+                }
+                if (k < 0) k = 0, v[0] = q, z[0] = -INF;
+                z[k + 1] = INF;
+            }
+            if (k < 0) continue;
+            int j = 0;
+            for (int x = 0; x < W; ++x) {
+                while (z[j + 1] < (float)x) ++j;
+                const int q = v[j];
+                idx[(size_t)y * W + x] = gy[(size_t)y * W + q] * W + q;
+                if (d2out) (*d2out)[(size_t)y * W + x] = (float)(x - q) * (x - q) + f[q];
+            }
+        }
+    });
+}
+
+// A box blur of a plane, twice (close to a Gaussian), radius r.
+void boxBlur2(std::vector<float>& p, int W, int H, int r) {
+    if (r <= 0) return;
+    std::vector<float> t(p.size());
+    for (int pass = 0; pass < 2; ++pass) {
+        parallelFor(H, 16, [&](long y0, long y1) {
+            for (int y = (int)y0; y < (int)y1; ++y) {
+                const float* a = &p[(size_t)y * W];
+                float* b = &t[(size_t)y * W];
+                double s = 0;
+                int n = 0;
+                for (int x = -r; x < W + r; ++x) {
+                    if (x + r < W && x + r >= 0) s += a[x + r], ++n;
+                    if (x - r - 1 >= 0 && x - r - 1 < W) s -= a[x - r - 1], --n;
+                    if (x >= 0 && x < W) b[x] = n ? (float)(s / n) : 0.0f;
+                }
+            }
+        });
+        parallelFor(W, 64, [&](long x0, long x1) {
+            for (int x = (int)x0; x < (int)x1; ++x) {
+                double s = 0;
+                int n = 0;
+                for (int y = -r; y < H + r; ++y) {
+                    if (y + r < H && y + r >= 0) s += t[(size_t)(y + r) * W + x], ++n;
+                    if (y - r - 1 >= 0 && y - r - 1 < H) s -= t[(size_t)(y - r - 1) * W + x], --n;
+                    if (y >= 0 && y < H) p[(size_t)y * W + x] = n ? (float)(s / n) : 0.0f;
+                }
+            }
+        });
+    }
+}
+
+// The fill of a push-pull depends on everything around a hole, so EdgeExtend and Inpaint fill
+// one whole area per frame and every tile cuts its pixels from that. Filling each tile on its own
+// (tile + padding) gave every tile a different average colour: big flat blocks where the holes
+// were wider than the padding (#164).
+struct FillResult {
+    Box box;
+    std::vector<std::vector<float>> planes;  // filled colour, unpremultiplied
+    std::vector<uint8_t> known;             // 1 where the input was solid (left as it was)
+};
+class FillCache {
+public:
+    template <class Make>
+    std::shared_ptr<const FillResult> get(uint64_t h, Make make) {
+        std::lock_guard<std::mutex> l(m_);  // other tiles wait for the one fill instead of each making their own
+        if (res_ && h == hash_) return res_;
+        res_.reset();
+        auto r = std::make_shared<FillResult>(make());
+        res_ = r;
+        hash_ = h;
+        return r;
+    }
+
+private:
+    std::mutex m_;
+    std::shared_ptr<const FillResult> res_;
+    uint64_t hash_ = 0;
+};
+uint64_t fillHash(Engine& e, Node* n, double f) {
+    const double sc = e.scale();
+    return hashCombine(e.hash(n, f), hashBytes(&sc, sizeof sc));
+}
+
 // EdgeExtend: the colour at the matte's edge carried out into the transparent areas (for clean
 // unpremultiplied edges); alpha unchanged.
 class EdgeExtendNode : public Node {
@@ -454,54 +577,109 @@ public:
         const int p = reach(e, f);
         return e.dod(input(0), f).pad(p, p);
     }
-    Box roi(Engine& e, int, const Box& req, double f) override {
-        const int p = reach(e, f) * 2 + 2;
-        return req.pad(p, p);
+    // the area filled at once: the output's extent, kept to the format plus the reach
+    Box fillBox(Engine& e, double f) {
+        const int p = reach(e, f);
+        return dod(e, f).intersect(nodeFormat(e, this, input(0), f).box().pad(p, p));
     }
+    Box roi(Engine& e, int, const Box& req, double f) override { return req.unite(fillBox(e, f)); }
     void render(RenderArgs& a, Image& out) override {
-        const int p = reach(a.engine, a.frame) * 2 + 2;
-        const Box B = a.region.pad(p, p);
-        ImagePtr src = a.fetch(input(0), B);
-        ImagePtr mat = input(1) ? a.fetch(input(1), B) : src;
+        const float thresh = 0.999f;
+        const bool premult = params.flag("premultiplied", true);
+        auto fill = cache_.get(fillHash(a.engine, this, a.frame), [&] {
+            FillResult r;
+            r.box = fillBox(a.engine, a.frame);
+            const Box& B = r.box;
+            const int W = B.width(), H = B.height();
+            r.planes.assign(3, std::vector<float>((size_t)W * H, 0.0f));
+            r.known.assign((size_t)W * H, 0);
+            if (B.empty()) return r;
+            ImagePtr src = a.fetch(input(0), B);
+            ImagePtr mat = input(1) ? a.fetch(input(1), B) : src;
+            const int ac = mat->ch(resolveChannelName(params.str("matte_channel", "A")));
+            const int sc[3] = {src->ch("R"), src->ch("G"), src->ch("B")};
+            parallelFor(H, 16, [&](long y0, long y1) {
+                for (int y = (int)y0; y < (int)y1; ++y)
+                for (int x = 0; x < W; ++x) {
+                    const size_t i = (size_t)y * W + x;
+                    const float al = ac >= 0 ? mat->at(B.x1 + x, B.y1 + y, ac) : 1.0f;
+                    // only the solid inside seeds the fill (the edge's own colour is mixed with what's behind)
+                    r.known[i] = al >= thresh;
+                    for (int c = 0; c < 3; ++c) {
+                        float v = sc[c] >= 0 ? src->at(B.x1 + x, B.y1 + y, sc[c]) : 0.0f;
+                        if (premult && al > 1e-6f) v /= al;
+                        r.planes[c][i] = v;
+                    }
+                }
+            });
+            // erode: the seeds stay this far inside the solid area, so a bright or spilled edge is
+            // replaced by the colours further in (#164)
+            const double erode = std::max(0.0, params.num("erode", a.frame, 0.0)) * a.engine.scale();
+            if (erode > 0) {
+                std::vector<uint8_t> outside(r.known.size());
+                for (size_t i = 0; i < outside.size(); ++i) outside[i] = !r.known[i];
+                std::vector<int> ni;
+                std::vector<float> d2;
+                nearestSeed(outside, W, H, ni, &d2);
+                const float e2 = (float)(erode * erode);
+                for (size_t i = 0; i < r.known.size(); ++i)
+                    if (r.known[i] && ni[i] >= 0 && d2[i] <= e2) r.known[i] = 0;
+            }
+            if (params.str("mode", "smooth fill") == "edge colours") {
+                // every pixel outside takes the colour of the nearest solid pixel: the edge's own colours
+                // carried straight out, as the classic edge extend does; "smooth" softens them as they go
+                std::vector<int> ni;
+                nearestSeed(r.known, W, H, ni);
+                for (int c = 0; c < 3; ++c) {
+                    std::vector<float> o = r.planes[c];
+                    for (size_t i = 0; i < o.size(); ++i)
+                        if (!r.known[i]) o[i] = ni[i] >= 0 ? r.planes[c][(size_t)ni[i]] : 0.0f;
+                    r.planes[c] = std::move(o);
+                }
+                const int rad = (int)std::lround(std::max(0.0, params.num("smooth", a.frame, 0.0)) * a.engine.scale());
+                if (rad > 0)
+                    for (int c = 0; c < 3; ++c) {
+                        std::vector<float> b = r.planes[c];
+                        boxBlur2(b, W, H, rad);
+                        for (size_t i = 0; i < b.size(); ++i)
+                            if (!r.known[i]) r.planes[c][i] = b[i];
+                    }
+            } else {
+                std::vector<float> w(r.known.size());
+                for (size_t i = 0; i < w.size(); ++i) w[i] = r.known[i] ? 1.0f : 0.0f;
+                pushPull(r.planes, w, W, H);
+            }
+            return r;
+        });
+        ImagePtr src = a.fetch(input(0), a.region);
+        ImagePtr mat = input(1) ? a.fetch(input(1), a.region) : src;
         const int ac = mat->ch(resolveChannelName(params.str("matte_channel", "A")));
         out.copyFrom(*src);
-        const int W = B.width(), H = B.height();
-        const bool premult = params.flag("premultiplied", true);
         std::vector<int> rgb = {out.ch("R"), out.ch("G"), out.ch("B")};
-        std::vector<std::vector<float>> planes(3, std::vector<float>((size_t)W * H, 0.0f));
-        std::vector<float> w((size_t)W * H, 0.0f);
         const int sc[3] = {src->ch("R"), src->ch("G"), src->ch("B")};
-        const float thresh = 0.999f;
-        for (int y = 0; y < H; ++y)
-            for (int x = 0; x < W; ++x) {
-                const size_t i = (size_t)y * W + x;
-                const float al = ac >= 0 ? mat->at(B.x1 + x, B.y1 + y, ac) : 1.0f;
-                // only the solid inside seeds the fill (the edge's own colour is mixed with what's behind)
-                const float seed = al >= thresh ? 1.0f : 0.0f;
-                w[i] = seed;
-                for (int c = 0; c < 3; ++c) {
-                    float v = sc[c] >= 0 ? src->at(B.x1 + x, B.y1 + y, sc[c]) : 0.0f;
-                    if (premult && al > 1e-6f) v /= al;
-                    planes[c][i] = v;
-                }
-            }
-        pushPull(planes, w, W, H);
+        const Box& B = fill->box;
+        const int W = B.width();
+        const bool premultOut = params.flag("premultiply_output", false);
         for (int y = out.bounds.y1; y < out.bounds.y2; ++y)
             for (int x = out.bounds.x1; x < out.bounds.x2; ++x) {
-                const size_t i = (size_t)(y - B.y1) * W + (x - B.x1);
+                const bool inFill = B.contains(x, y);
+                const size_t i = inFill ? (size_t)(y - B.y1) * W + (x - B.x1) : 0;
                 const float al = ac >= 0 ? mat->at(x, y, ac) : 1.0f;
                 float* o = out.px(x, y);
                 for (int c = 0; c < 3; ++c) {
                     if (rgb[c] < 0) continue;
                     float orig = sc[c] >= 0 ? src->at(x, y, sc[c]) : 0.0f;
                     if (premult && al > 1e-6f) orig /= al;
-                    // inside: the original (unpremultiplied); outside: the extended colour; the edge between
-                    float v = al >= thresh ? orig : planes[c][i];
-                    if (params.flag("premultiply_output", false)) v *= al;
+                    // the solid inside (less any erode): the original (unpremultiplied); elsewhere the extended colour
+                    float v = !inFill || fill->known[i] ? orig : fill->planes[c][i];
+                    if (premultOut) v *= al;
                     o[rgb[c]] = v;
                 }
             }
     }
+
+private:
+    FillCache cache_;
 };
 
 // Inpaint: fills the holes (the matte input's alpha, else the input's own transparency) from around them.
@@ -515,42 +693,66 @@ public:
         Box b = e.dod(input(0), f);
         return input(1) ? b.unite(e.dod(input(1), f)) : b.unite(nodeFormat(e, this, input(0), f).box());
     }
-    Box roi(Engine& e, int, const Box& req, double f) override {
+    // the area filled at once: the output's extent, kept to the format plus the reach
+    Box fillBox(Engine& e, double f) {
         const int p = reach(e, f) + 2;
-        return req.pad(p, p);
+        return dod(e, f).intersect(nodeFormat(e, this, input(0), f).box().pad(p, p));
     }
+    Box roi(Engine& e, int, const Box& req, double f) override { return req.unite(fillBox(e, f)); }
     void render(RenderArgs& a, Image& out) override {
-        const int p = reach(a.engine, a.frame) + 2;
-        const Box B = a.region.pad(p, p);
-        ImagePtr src = a.fetch(input(0), B);
-        ImagePtr mat = input(1) ? a.fetch(input(1), B) : nullptr;
-        const int mc = mat ? mat->ch(resolveChannelName(params.str("matte_channel", "A"))) : -1;
-        const int sa = src->ch("A");
+        ImagePtr src = a.fetch(input(0), a.region);
         out.copyFrom(*src);
         auto idx = selected(*this, out, "rgba");
-        const int W = B.width(), H = B.height();
-        std::vector<std::vector<float>> planes(idx.size(), std::vector<float>((size_t)W * H, 0.0f));
-        std::vector<float> w((size_t)W * H, 0.0f);
-        std::vector<int> sidx;
-        for (int i : idx) sidx.push_back(src->ch(out.channels[i]));
-        for (int y = 0; y < H; ++y)
-            for (int x = 0; x < W; ++x) {
-                const size_t i = (size_t)y * W + x;
-                const float hole = mat ? (mc >= 0 ? mat->at(B.x1 + x, B.y1 + y, mc) : 0.0f) : (sa >= 0 ? 1 - src->at(B.x1 + x, B.y1 + y, sa) : 0.0f);
-                w[i] = std::clamp(1 - hole, 0.0f, 1.0f) >= 0.999f ? 1.0f : 0.0f;
-                for (size_t k = 0; k < idx.size(); ++k) planes[k][i] = sidx[k] >= 0 ? src->at(B.x1 + x, B.y1 + y, sidx[k]) : 0.0f;
-            }
-        auto w0 = w;
-        pushPull(planes, w, W, H);
+        ImagePtr mat = input(1) ? a.fetch(input(1), a.region) : nullptr;
+        const int mc = mat ? mat->ch(resolveChannelName(params.str("matte_channel", "A"))) : -1;
+        auto holeAt = [&](const Image& s, const Image* m, int x, int y) {
+            if (m) return mc >= 0 ? m->at(x, y, mc) : 0.0f;
+            const int sa = s.ch("A");
+            return sa >= 0 ? 1 - s.at(x, y, sa) : 0.0f;
+        };
+        auto fill = cache_.get(fillHash(a.engine, this, a.frame), [&] {
+            FillResult r;
+            r.box = fillBox(a.engine, a.frame);
+            const Box& B = r.box;
+            const int W = B.width(), H = B.height();
+            r.planes.assign(idx.size(), std::vector<float>((size_t)W * H, 0.0f));
+            r.known.assign((size_t)W * H, 0);
+            if (B.empty()) return r;
+            ImagePtr fs = a.fetch(input(0), B);
+            ImagePtr fm = input(1) ? a.fetch(input(1), B) : nullptr;
+            std::vector<int> sidx;
+            for (int i : idx) sidx.push_back(fs->ch(out.channels[i]));
+            std::vector<float> w((size_t)W * H, 0.0f);
+            parallelFor(H, 16, [&](long y0, long y1) {
+                for (int y = (int)y0; y < (int)y1; ++y)
+                for (int x = 0; x < W; ++x) {
+                    const size_t i = (size_t)y * W + x;
+                    const float hole = holeAt(*fs, fm.get(), B.x1 + x, B.y1 + y);
+                    const bool solid = std::clamp(1 - hole, 0.0f, 1.0f) >= 0.999f;
+                    w[i] = solid ? 1.0f : 0.0f;
+                    r.known[i] = solid;
+                    for (size_t k = 0; k < idx.size(); ++k) r.planes[k][i] = sidx[k] >= 0 ? fs->at(B.x1 + x, B.y1 + y, sidx[k]) : 0.0f;
+                }
+            });
+            pushPull(r.planes, w, W, H);
+            return r;
+        });
+        const Box& B = fill->box;
+        const int W = B.width();
+        if (fill->planes.size() != idx.size()) return;
         for (int y = out.bounds.y1; y < out.bounds.y2; ++y)
             for (int x = out.bounds.x1; x < out.bounds.x2; ++x) {
+                if (!B.contains(x, y)) continue;
                 const size_t i = (size_t)(y - B.y1) * W + (x - B.x1);
-                if (w0[i] >= 1) continue;
+                if (fill->known[i]) continue;
                 const float hole = mat ? (mc >= 0 ? mat->at(x, y, mc) : 0.0f) : 1.0f;
                 float* o = out.px(x, y);
-                for (size_t k = 0; k < idx.size(); ++k) o[idx[k]] += (planes[k][i] - o[idx[k]]) * std::clamp(hole, 0.0f, 1.0f);
+                for (size_t k = 0; k < idx.size(); ++k) o[idx[k]] += (fill->planes[k][i] - o[idx[k]]) * std::clamp(hole, 0.0f, 1.0f);
             }
     }
+
+private:
+    FillCache cache_;
 };
 
 // MarkerRemoval: paints out what's inside a rectangle (a tracking marker) from the pixels around it.

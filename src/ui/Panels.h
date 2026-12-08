@@ -10,6 +10,7 @@
 
 #include "core/Deep.h"
 #include "core/Schema.h"
+#include "Look.h"
 #include "App.h"
 #include "nodes/Roto.h"
 #include "ViewerGL.h"
@@ -40,6 +41,7 @@ struct ThemeColors {
     unsigned int icon = 0xFFC0C0C0;     // toolbar line icons
     unsigned int segment = 0xFF242424, segmentOn = 0xFF484848;
     unsigned int bg = 0xFF282828;
+    float rounding = 1.0f;      // corner radius factor: 0 = square (Look::square)
     ImFont* regular = nullptr;  // labels, menus (the default font)
     ImFont* medium = nullptr;   // values, names, headers
     ImFont* small = nullptr;    // uppercase section headers, captions
@@ -55,6 +57,7 @@ const std::vector<std::string>& themeNames();
 std::string themeLabel(const std::string& name);
 // A node category's line icon, centred on c, about 2s across.
 void categoryIcon(ImDrawList* dl, const std::string& cat, ImVec2 c, float s, unsigned int col);
+// Switches to a built-in theme's look (the same theme again keeps the user's changes) and applies it.
 void applyTheme(const std::string& name);  // also re-reads STRATA_PREVIEW_THEME (screenshots)
 
 struct ViewerState {
@@ -69,6 +72,7 @@ struct ViewerState {
     std::string cryptoLayer, cryptoMatteList, cryptoBuiltWith;
     std::string layer = "rgba";
     std::vector<std::string> layers = {"rgba"};
+    bool fullRes = false;
     int resolutionDivisor = 0;  // 0 uses the existing zoom-based render scale
     Box reqRegion;        // last region requested from the renderer (full-res pixels)
     double reqScale = 0;
@@ -89,10 +93,11 @@ struct ViewerState {
     bool inputProcess = true;
     bool safeZone = false, fullBuffer = false;
     bool proxy = false;
+    float rowRightW[2] = {0, 0};  // Look::viewerRows: the right-aligned groups' widths last frame
     bool hovered = false;
     bool matte = false;      // M
     bool checkerboard = false, clippingWarning = false;
-    bool showFormat = true, showBounds = true, cropFormat = false, correctPixelAspect = false;
+    bool showFormat = true, showBounds = true, cropFormat = false, correctPixelAspect = true;
     int guides = 0, maskMode = 0, maskAspect = 0;
     bool roiEnabled = false, roiDraw = false, roiDragging = false;
     int roiDragEdges = 0;
@@ -129,6 +134,19 @@ struct ViewerState {
     std::string deepNode;
     bool deepAsked = false;
     DeepPtr deepAt;
+    // Shift+O: pixels outside the format shown (overscan) or hidden
+    bool overscan = true;
+    // D: this node twice, beside itself (1) or above (2), the second copy in its own channels
+    // (Shift+D: channelB, -1 = as the first); also B's channels when comparing side by side
+    int dual = 0;
+    int channelB = -1;
+    // Pixel Analyzer (its panel open: Shift+Ctrl+drag a box in the viewer)
+    // Follow a Tracker: the view moves with the track (stabilised viewing while painting)
+    std::string follow;
+    double followRef[2] = {0, 0};  // the view centre, in the tracker's reference frame
+    Box analyzeBox;  // full-res pixels
+    bool analyzeDrag = false;
+    ImVec2 analyzeStart;
 };
 
 // The Viewer's 3D mode (Tab): Maya-style navigation and manipulators.
@@ -188,6 +206,7 @@ struct GraphState {
     ImVec2 zoomAnchor;  // Zoom drag: the screen point that stays put
     bool comboZoom = false;  // the Zoom came from middle + left held together (back to a pan when left is let go)
     ImVec2 cutStart;    // Alt+drag: where the cutting line started (screen)
+    std::vector<ImVec2> cutPath;  // ... and the path the mouse took since (graph space: it stays put if the graph scrolls)
     std::string level;  // the group shown ("" = the top level)
     ImVec2 resizeOrig;  // backdrop size when a resize started
     ImVec2 dragStartScreen;
@@ -210,10 +229,12 @@ struct GraphState {
     int dragInput = -1;
     // snapping while moving: the line the dragged node lines up on (NaN: none) and where the other node is
     float snapX = 0, snapY = 0, snapXTo = 0, snapYTo = 0;
+    bool ctrlMadeDot = false;  // a Dot made with Ctrl+drag on a pipe: the Ctrl that made it doesn't stop its snapping
     std::string lastClicked;
     std::vector<std::string> selOrder;  // selection in click order (Y / Shift+Y)
     ImVec2 lastSize = {800, 400};
     ImVec2 mouseGraph = {0, 0};
+    bool openLayerPick = false;  // the right-click menu's Layers... (the popup opens outside the menu)
     bool hovered = false;
     bool openTab = false, openFind = false, openRename = false, openInfo = false;
     char renameBuf[128] = {0};
@@ -224,6 +245,17 @@ struct GraphState {
     bool createAtValid = false;
     std::vector<GizmoEntry> gizmos;  // listed when a menu opens
     double gizmosListedAt = -1e9;
+    // a pipe let go in empty space: the node search opens, and the node made there is wired to it
+    // (wireFrom: its input takes this node's output; wireTo/wireToInput: it feeds that input)
+    bool wirePending = false;
+    std::string wireFrom, wireTo;
+    int wireToInput = -1;
+    // click-click connect: a port clicked (not dragged) carries a pipe until the next click
+    bool clickLink = false;
+    std::string layerPick;  // Ctrl+click on a node's output: the node whose layers the menu lists
+    // backdrop styling popup (on create, or a double-click on its title)
+    std::string styleBackdrop;
+    bool openBackdropStyle = false;
 };
 
 // Roto / RotoPaint tools in the viewer (active while such a node's properties are open).
@@ -254,14 +286,20 @@ struct RotoState {
     bool onion = false;
     float onionAmount = 0.5f;
     int onionFrames = 3;
+    int onionAfter = -1, onionStep = 1;
+    bool timelineSelOnly = false;  // the timeline marks only the selected shapes' keys  // frames ahead (-1: as many as back), every Nth frame
     bool featherLink = true;            // moving a point takes its feather point with it
     bool labelPoints = false, hideCurves = false, hidePoints = false, hideJack = false, hideJackOnMove = false;
+    bool bare = false;  // set by the viewer: Q hid the overlays while a brush is picked - paint on, nothing else drawn (#20)
     std::set<std::pair<int, int>> fsel; // selected feather points (Select Feather Points)
     int flyGroup = -1;                  // toolbar: the group being pressed (held: its menu opens)
     double flyPress = 0;
     std::string node;                   // node the selection belongs to
     std::set<std::pair<int, int>> sel;  // selected (item, point)
     int curShape = -1;                  // item shown in the properties panel
+    std::set<int> listSel;              // layers picked in the curves list too (Ctrl / Shift: #20)
+    int listAnchor = -1;                // the list's last plain click (Shift selects from it)
+    std::set<std::string> folded;       // layers folded up in the curves list ("node/layer")
     // Bezier / B-spline being drawn
     bool drawing = false;
     roto::Pts drawPts;
@@ -272,6 +310,8 @@ struct RotoState {
     uint64_t pendingSerial = 0;
     double pendingT = 0;
     float brushColor[4] = {1, 1, 1, 1};
+    float brushBgColor[4] = {0, 0, 0, 1};  // the second colour (Shift+X swaps them)
+    std::string brushRange = "all";        // dodge / burn: all, shadows, midtones, highlights
     float brushSize = 25, brushHardness = 0.2f, brushOpacity = 1;
     // new strokes' settings (the tool settings bar)
     float brushSpacing = 0.1f, brushEffect = 1;  // effect: blur / sharpen / smear / dodge / burn strength
@@ -279,7 +319,7 @@ struct RotoState {
     bool pressureSize = true, pressureOpacity = false, pressureHardness = false;
     int cloneTimeOffset = 0;
     bool cloneTimeAbsolute = false;
-    std::string cloneSourceInput = "bg";              // clone: bg or bg1 (reveal: bg1 or bg)
+    std::string cloneSourceInput = "fg";              // clone: fg (the painted picture, #166), bg or bg1 (reveal: bg1 or bg)
     std::string revealSourceInput = "bg1";
     float cloneRotate = 0, cloneScale = 1;
     bool cloneAlignFlow = false;
@@ -291,7 +331,7 @@ struct RotoState {
     bool cloneSourceSet = false, cloneOffsetSet = false;
     ImVec2 cloneSource, cloneOffset;    // image space; offset = destination - source
     // Mouse drags
-    enum class Drag { None, Points, TanL, TanR, Feather, PointFeather, Marquee, Box, NewTangent, Jack, JackRotate, Paint, BrushSize, FeatherPts, LineWidth, LineFeather,
+    enum class Drag { None, Points, TanL, TanR, Feather, FeatherTanL, FeatherTanR, PointFeather, Marquee, Box, NewTangent, Jack, JackRotate, Paint, BrushSize, FeatherPts, LineWidth, LineFeather,
                       Freehand, Reshape, ReshapeSize } drag = Drag::None;
     int lineShape = -1, linePoint = -1;  // an open spline's width / feather handle being dragged
     ImVec2 dragStartImg, dragStartScreen;
@@ -326,6 +366,11 @@ struct TrackerState {
     bool fillInside = true, fillBefore = false, fillAfter = true;
     float fillRedo = 0;                // also refill keys with an error above this (0: off)
     int fillMaxGap = 0;                // longest gap filled (0: any)
+    // the placement gizmo (match-move modes): the input's corners placed on the track
+    bool place = false;
+    int placeDrag = -1;                // 0-3 a corner, 4 the whole quad
+    double placeOrig[8] = {0};
+    ImVec2 placeStart;                 // where the drag started (reference-frame pixels)
 };
 
 // PlanarTracker tools in the viewer.
@@ -360,6 +405,10 @@ struct CamTrackerState {
     float scaleDistance = 1.0f;
     float deleteError = 3.0f;
     bool carryLinked = true;  // moving the scene moves the cameras / cards / geometry made from it
+    int guideAxis = -1;       // drawing guides along this axis (0 x, 1 y, 2 z; -1 off)
+    bool guiding = false;     // a guide being dragged out
+    double guideStart[2] = {0, 0};
+    std::string importFrom;   // Tracker whose tracks "add custom tracks" takes
 };
 
 // Colour picking from the viewer for a Color knob (the knob's "pick" button).
@@ -414,12 +463,18 @@ struct CurveEditorState {
     std::set<KeySel> sel;
     std::set<CurveRef> hidden;
     // dragging
-    int drag = 0;          // 0 none, 1 keys, 2 tangent, 3 marquee, 4 pan
+    int drag = 0;          // 0 none, 1 keys, 2 tangent, 3 marquee, 4 pan, 5 scrub, 7 transform box
     ImVec2 dragStart;
     std::map<KeySel, std::pair<double, double>> dragOrig;  // key -> (frame, value) at drag start
+    // the transform box around 2+ selected keys (#166): which handle is dragged (0 left, 1 right,
+    // 2 bottom, 3 top, 4-7 corners), and the box (frames / values) at the drag's start
+    int boxHandle = -1;
+    double boxF0 = 0, boxF1 = 0, boxV0 = 0, boxV1 = 0;
+    bool showBox = true;
     KeySel dragHandleKey;
     int dragHandleSide = 1;
     bool snap = true;
+    bool hideFlat = false;  // hide curves whose keys all hold one value
 };
 struct DopeSheetState {
     double f0 = 0, f1 = 100;
@@ -449,6 +504,11 @@ struct FloatPanel {
     json params;
     json backdropStyle;
     bool focus = true;
+    ImVec2 at{-1, -1};  // where the mouse was when it opened: the window appears there (#150); <0: ImGui's place
+    // Look::fitPanels: sized to its knobs for its first few frames (their height is known once drawn)
+    float knobsH = 0;
+    int fitFrames = 0;
+    ImVec2 workLo{0, 0}, workHi{0, 0};  // the monitor's work area it opened on
 };
 
 struct FlipbookState {
@@ -475,6 +535,7 @@ struct ViewerCaptureState {
 };
 
 struct UiState {
+    bool showDisplayPrefs = false;
     std::vector<FloatPanel> floatPanels;
     std::map<std::string, json> keyerPanelDefaults;
     // ImageGen's contact sheet: Space over it toggles the 1:1 view of the selected take (not maximize)
@@ -484,6 +545,8 @@ struct UiState {
         bool spaceToggle = false;   // Space was pressed there (the panel consumes it)
     } imageGen;
     ViewerState viewer;
+    bool showScopes = false, showAnalyzer = false;  // Viewer > Scopes / Pixel Analyzer panels
+    int scopeMode = 0;                              // 0 waveform, 1 RGB parade, 2 vectorscope, 3 histogram
     CurveEditorState curves;
     DopeSheetState dope;
     GraphState graph;
@@ -518,6 +581,8 @@ struct UiState {
     bool openGotoFrame = false;
     int gotoFrame = 1;
     std::string toggleMaximize;   // Space: panel to maximize (or restore)
+    // Cinema mode (#145): the viewer alone, full screen, no toolbars, timeline or overlays. ` or Esc.
+    bool cinema = false, toggleCinema = false;
     std::string newViewer;        // Ctrl+I made this Viewer node: dock its panel beside the main viewer
     // The viewer panels: ui.viewer is the state of the active viewer's panel (app.activeViewer);
     // the others keep theirs here, by Viewer node name.
@@ -526,7 +591,9 @@ struct UiState {
     std::string hoverViewer;      // the Viewer node of the viewer panel under the mouse
     std::string activateNext;     // a click in this viewer's panel: make it active next frame
     int splitViewers = 0;
-    std::string pendingTheme;     // Preferences > Theme: applied before the next frame         // Viewer menu: 1 lay the viewer panels side by side, 2 stacked
+    std::string pendingTheme;     // Preferences > Theme: applied before the next frame
+    bool pendingLook = false;
+    int prefsTab = -1;            // Preferences opens on this tab (0 General, 1 Colours); -1: where it was     // Preferences > Colours changed look(): applied before the next frame         // Viewer menu: 1 lay the viewer panels side by side, 2 stacked
     std::string maximized;        // currently maximized panel
     bool soloTab = false;         // pane-menu solo hides even the Viewer's companion timeline
     std::set<std::string> closedPanels;  // panels closed from the pane menu
@@ -576,6 +643,13 @@ struct UiState {
     std::optional<std::pair<int, int>> flipbookSetup;
     int frameIncrement = 10;
     double measuredFps = 0, lastAdvance = 0;
+    float audioLaneH = 34;   // the timeline's audio lanes (drag a lane's bottom edge)
+    bool audioMute = false;  // Project > audio > mute all
+    bool audioFullSpeedOnly = true;  // Project > audio: quiet while playback runs slower than the fps (#166)
+    // Edit mode (Viewer > Edit Mode): the viewed shot cut between its neighbours; what to go back to
+    bool editMode = false;
+    std::string editPrevViewed, editPrevRange;
+    bool editPrevInOut = false;
     // Window name for a panel. A maximized panel is drawn as a separate floating
     // window so the docked layout stays exactly as it was.
     std::string win(const char* panel) const {
@@ -627,6 +701,16 @@ void keepDockResizable();
 void drawCurveEditor(App& app, UiState& ui);
 void drawDopeSheet(App& app, UiState& ui);
 void tickPlayback(App& app, UiState& ui);
+// Audio tracks (AudioTracks.cpp): kept in sync with playback; lanes under the timeline; the Project panel's section
+void tickAudio(App& app, UiState& ui);
+void addAudioTrack(App& app, const std::string& path);
+float audioLanesHeight(const App& app, const UiState& ui);
+void drawAudioLanes(App& app, UiState& ui, ImVec2 labelPos, float labelW, float x0, float x1, float y, int first, int last,
+                    float margin);
+void drawAudioSection(App& app, UiState& ui);
+// Edit mode (AudioTracks.cpp): play the viewed shot with the shots before and after it (Project > edit mode)
+void toggleEditMode(App& app, UiState& ui);
+void drawEditSection(App& app, UiState& ui);
 void drawNodeGraph(App& app, UiState& ui);
 void drawProperties(App& app, UiState& ui);
 void drawBackgroundRenders(App& app, UiState& ui);
@@ -669,6 +753,9 @@ void graphCopy(App& app, bool cut);
 void graphPaste(App& app, UiState& ui);
 void graphDuplicate(App& app, bool branch, GraphState* dragCopies = nullptr);  // dragCopies: Alt+drag (copies in place, dragged)
 void graphAutoAlign(App& app, UiState& ui);
+void graphToggleStamps(App& app);
+// The node's postage stamp texture (GL name), when it shows one; false otherwise.
+bool graphStampTexture(App& app, const Node* n, unsigned* tex, int* w, int* h);  // Alt+T: a thumbnail on the selected nodes, or off
 void runNodeButton(App& app, UiState& ui, Node* n, const std::string& action);  // a knob button, as if clicked (tests)  // Alt+Shift+A: lay the selection out as a tidy tree, no overlaps
 void graphToggleBackdrop(App& app, Node* backdrop);  // collapse a backdrop to a node's size (with its nodes) / open it
 void graphToggleDisable(App& app);
@@ -686,11 +773,11 @@ void drawProjectPanel(App& app, UiState& ui, bool* keepOpen);
 struct ViewXf {
     ImVec2 center, pan;
     float zoom = 1;
-    float pixelAspect = 1;
+    float par = 1;  // the viewer's pixel aspect: image x is drawn par times wider (#126)
     ImVec2 toScreen(double x, double y) const {
-        return ImVec2(center.x + (float)((x - pan.x) * zoom * pixelAspect), center.y - (float)((y - pan.y) * zoom));
+        return ImVec2(center.x + (float)((x - pan.x) * zoom * par), center.y - (float)((y - pan.y) * zoom));
     }
-    ImVec2 toImage(ImVec2 s) const { return ImVec2(pan.x + (s.x - center.x) / (zoom * pixelAspect), pan.y - (s.y - center.y) / zoom); }
+    ImVec2 toImage(ImVec2 s) const { return ImVec2(pan.x + (s.x - center.x) / (zoom * par), pan.y - (s.y - center.y) / zoom); }
 };
 // A node's format at full resolution (the UI's engine; the project's format if it can't be read).
 Format nodeFormatUI(App& app, Node* n, double f);
@@ -767,6 +854,7 @@ void drawCamTrackerPanel(App& app, UiState& ui, Node* n);
 void drawMLPanel(App& app, UiState& ui, Node* n);  // ML nodes: worker, models, run
 // The ML worker's row (state, Set up ML, HF token); `needPkg`: a Python package the node needs.
 void drawMLWorker(App& app, const std::string& needPkg);
+void drawMLModelRow(App& app, const std::string& id);  // a model's ready / Download / install by hand row
 // ImageGen's panel (ImageGenPanel.cpp): Generate bar, contact sheet, source chip, mode, LoRA stack,
 // size presets. `knob` draws one of the node's schema knobs by name with the panel's own widgets.
 void drawImageGenPanel(App& app, UiState& ui, Node* n, const std::function<void(const char*)>& knob);
@@ -781,6 +869,7 @@ void drawTrackerPanel(App& app, UiState& ui, Node* n);
 // Bake a Tracker's match-move into keys (exports and roto shapes).
 std::vector<std::pair<double, json>> trackerMatchMove(Node* tracker, double ref);
 void drawRotoViewer(App& app, UiState& ui, ImDrawList* dl, ImVec2 p0, ImVec2 p1, const ViewXf& xf, bool hovered);
+bool rotoBrushActive(App& app, UiState& ui);  // a RotoPaint's brush is the roto tool
 bool rotoHotkeys(App& app, UiState& ui);
 // The viewer's roto tool settings row (new shapes' colour / blend / opacity / lifetime, onion skin,
 // what's shown, lock / keys for the selection), under the viewer toolbar while a Roto is open.
@@ -793,8 +882,18 @@ void drawSplineWarpSwitch(App& app, UiState& ui, Node* n);  // SplineWarp: edit 
 // Shuffle's channel-routing knobs (Properties).
 void drawShufflePanel(App& app, UiState& ui, Node* n);
 // Hotkeys
-struct Shortcut { const char* context; const char* keys; const char* action; bool available; };
+// A row of Help > Keyboard Shortcuts. With an id it's an action the user can rebind (Keymap.h) and
+// keys are its default keys; without one the row only describes a fixed key or mouse gesture.
+struct Shortcut {
+    const char* context;
+    const char* keys;
+    const char* action;
+    bool available;
+    const char* id = nullptr;
+};
 const std::vector<Shortcut>& shortcuts();
+// Help > Keyboard Shortcuts: every key, and changing them (Keymap.h).
+void drawShortcutsWindow(App& app, UiState& ui);
 void handleHotkeys(App& app, UiState& ui);
 void openFileDialog(UiState& ui, const std::string& title, bool saving, std::vector<std::string> exts,
                     std::function<void(const std::string&)> onOk, const std::string& startDir = "");
@@ -802,6 +901,10 @@ void openFileDialog(UiState& ui, const std::string& title, bool saving, std::vec
 void openFolderDialog(UiState& ui, const std::string& title, std::function<void(const std::string&)> onOk,
                       const std::string& startDir = "");
 void drawFileDialog(App& app, UiState& ui);
+// Asks for an .abc path and writes the node's 3D (Scene3D, VanishingCamera, CameraTracker...) there.
+void exportAlembic(App& app, UiState& ui, Node* n);
+// The same without the dialog (".abc" added when missing); false (with a message) when nothing was written.
+bool exportAlembicTo(App& app, Node* n, const std::string& path);
 // Render > Render (F5) / Render Selected (F7) / a Write's Render button: the classic Render dialog.
 void openRenderDialog(App& app, UiState& ui, bool selectedOnly, std::vector<std::string> writes = {});
 void testSelectInBrowser(const std::string& name);
@@ -812,9 +915,13 @@ extern ImVec2 gTest3DOrigin, gTest3DSize;  // STRATA_TEST_SCENE3D: the (first) 3
 extern ImVec2 gTestDeepHover;  // STRATA_TEST_DEEPHOVER: the screen position of the pixel to rest on (Viewer.cpp)
 extern ImVec2 gTestXformCentre;  // STRATA_TEST_VIEWERCLICK: the open Transform's centre handle (TransformTool.cpp)
 bool graphTestPipe(App& app, UiState& ui, int frame);
+// Tests: where each of a node's inputs comes in, "label:side@x,y" (side T, L or R; graph units).
+std::string graphPortsText(App& app, const std::string& node);
 
 bool typingInText();
 void viewerUpload(ViewerState& v);  // rebuild the display texture
+void drawScopesPanel(App& app, UiState& ui);    // Viewer > Scopes (the active viewer's image)
+void drawAnalyzerPanel(App& app, UiState& ui);  // Viewer > Pixel Analyzer
 void viewerFit(ViewerState& v, ImVec2 size);
 // Make `name` the active viewer: its panel's state moves into ui.viewer, it drives the main render.
 void activateViewer(App& app, UiState& ui, const std::string& name);

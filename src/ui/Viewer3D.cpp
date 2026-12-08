@@ -22,6 +22,7 @@
 #include <set>
 
 #include "GL.h"
+#include "Keymap.h"
 #include "Panels.h"
 #include "nodes/CameraTrackerNode.h"
 #include "nodes/Geo.h"
@@ -424,6 +425,20 @@ M3 lookRotation(const V3& forward, const V3& upHint = V3(0, 1, 0)) {
     return R;
 }
 
+// Preferences > 3D up axis "Z up": the viewer's own views (persp orbit, top / front / side, the
+// grid) are turned so +Z is up, Blender / 3ds Max style. The scene itself is unchanged.
+bool gZUp = false;
+const M3& zUpTurn() {  // Y-up view space -> Z-up: (x, y, z) -> (x, -z, y)
+    static const M3 T = [] {
+        M3 t;
+        t.m[0][0] = 1, t.m[0][1] = 0, t.m[0][2] = 0;
+        t.m[1][0] = 0, t.m[1][1] = 0, t.m[1][2] = -1;
+        t.m[2][0] = 0, t.m[2][1] = 1, t.m[2][2] = 0;
+        return t;
+    }();
+    return T;
+}
+
 V3 orbitOffset(const View3DState& s) {
     double y = s.yaw * M_PI / 180, p = s.pitch * M_PI / 180;
     return V3(std::sin(y) * std::cos(p), -std::sin(p), std::cos(y) * std::cos(p)) * s.dist;
@@ -435,6 +450,7 @@ View makeView(App& app, View3DState& s, const geo::SceneData& sd, double vw, dou
     View v;
     v.vw = vw;
     v.vh = vh;
+    gZUp = app.up3d == "z";
     int oi = orthoIndex(s.view);
     if (oi >= 0) {
         auto& o = s.ortho[oi];
@@ -452,6 +468,10 @@ View makeView(App& app, View3DState& s, const geo::SceneData& sd, double vw, dou
         }
         v.nearZ = 1;
         v.farZ = 20000;
+        if (gZUp) {
+            v.R = zUpTurn() * v.R;
+            v.C = zUpTurn() * v.C;
+        }
         return v;
     }
     if (s.view != "persp") {
@@ -473,8 +493,9 @@ View makeView(App& app, View3DState& s, const geo::SceneData& sd, double vw, dou
         s.view = "persp";  // the camera is gone
     }
     V3 coi(s.coi[0], s.coi[1], s.coi[2]);
-    v.C = coi + orbitOffset(s);
-    v.R = lookRotation(coi - v.C);
+    const V3 off = orbitOffset(s);
+    v.C = coi + (gZUp ? zUpTurn() * off : off);
+    v.R = gZUp ? zUpTurn() * lookRotation(-off) : lookRotation(-off);
     v.fp = s.focal / 36.0 * vw;
     v.nearZ = std::max(1e-4, s.dist * 0.002);
     v.farZ = std::max(1000.0, s.dist * 1000);
@@ -494,6 +515,7 @@ void toPersp(View3DState& s, const View& v) {
     s.coi[1] = coi.y;
     s.coi[2] = coi.z;
     s.dist = d;
+    if (gZUp) f = zUpTurn().transposed() * f;  // (the orbit's angles are in Y-up terms)
     s.pitch = std::asin(std::clamp(f.y, -1.0, 1.0)) * 180 / M_PI;
     s.yaw = std::atan2(-f.x, -f.z) * 180 / M_PI;
     s.focal = v.fp / v.vw * 36.0;
@@ -866,6 +888,7 @@ struct RenderJob {
     float fbs = 1;
     int display = 6;
     bool grid = true;
+    bool zUp = false;  // the grid on XY (Preferences: Z up)
     std::vector<JobObj> objs;
     LineBatch lines, pts, cloud;
 };
@@ -941,8 +964,13 @@ void renderJob(const ImDrawList*, const ImDrawCmd* cmd) {
         LineBatch gb;
         for (int i = -10; i <= 10; ++i) {
             ImU32 col = i == 0 ? IM_COL32(20, 20, 20, 255) : IM_COL32(120, 124, 130, 255);
-            gb.add(V3(i, 0, -10), V3(i, 0, 10), col);
-            gb.add(V3(-10, 0, i), V3(10, 0, i), col);
+            if (J.zUp) {  // the ground is the XY plane
+                gb.add(V3(i, -10, 0), V3(i, 10, 0), col);
+                gb.add(V3(-10, i, 0), V3(10, i, 0), col);
+            } else {
+                gb.add(V3(i, 0, -10), V3(i, 0, 10), col);
+                gb.add(V3(-10, 0, i), V3(10, 0, i), col);
+            }
         }
         drawLines(gb, mvp, GL_LINES);
     }
@@ -1454,19 +1482,38 @@ void drawViewer3DPane(App& app, UiState& ui, ImVec2 p0, ImVec2 size, bool intera
         else if (ImGui::IsMouseClicked(ImGuiMouseButton_Middle)) s.nav = View3DState::Nav::Track;
         else if (ImGui::IsMouseClicked(ImGuiMouseButton_Right)) s.nav = View3DState::Nav::Dolly;
     }
-    // Preferences > Middle-drag zooms: a middle drag dollies without Alt (tablets, issue #23)
-    if (hovered && !alt && app.middleDragZooms && s.nav == View3DState::Nav::None && ImGui::IsMouseClicked(ImGuiMouseButton_Middle))
-        s.nav = View3DState::Nav::Dolly;
+    // Without Alt a middle drag works like the node graph (issue #104, pens): it pans, middle + left
+    // zooms, and holding Ctrl rotates. Preferences > Middle-drag zooms makes the plain drag zoom (#23).
+    static bool graphNav = false;
+    static bool blenderNav = false;  // the Blender-style middle drag: orbit, Shift pans, Ctrl zooms
+    if (hovered && !alt && s.nav == View3DState::Nav::None && ImGui::IsMouseClicked(ImGuiMouseButton_Middle)) {
+        if (app.nav3d == "blender") {
+            s.nav = io.KeyShift ? View3DState::Nav::Track : io.KeyCtrl ? View3DState::Nav::Dolly : View3DState::Nav::Tumble;
+            blenderNav = true;
+        } else {
+            s.nav = app.middleDragZooms ? View3DState::Nav::Dolly : View3DState::Nav::Track;
+            graphNav = true;
+        }
+    }
+    if (s.nav == View3DState::Nav::None) blenderNav = false;
+    if (blenderNav && !ImGui::IsMouseDown(ImGuiMouseButton_Middle)) s.nav = View3DState::Nav::None;
+    if (s.nav == View3DState::Nav::None) graphNav = false;
     if (s.nav != View3DState::Nav::None && interactive) {
         bool down = ImGui::IsMouseDown(ImGuiMouseButton_Left) || ImGui::IsMouseDown(ImGuiMouseButton_Middle) ||
                     ImGui::IsMouseDown(ImGuiMouseButton_Right);
+        if (graphNav && !ImGui::IsMouseDown(ImGuiMouseButton_Middle)) down = false;  // the middle drag ended
         if (!down) {
             s.nav = View3DState::Nav::None;
         } else if (io.MouseDelta.x != 0 || io.MouseDelta.y != 0) {
             double dx = io.MouseDelta.x*app.preferences.value("camera_speed",1.0), dy = io.MouseDelta.y*app.preferences.value("camera_speed",1.0);
             View3DState::Nav nav = s.nav;
             // left + middle together dollies, like Maya
-            if (nav == View3DState::Nav::Tumble && ImGui::IsMouseDown(ImGuiMouseButton_Middle)) nav = View3DState::Nav::Dolly;
+            if (nav == View3DState::Nav::Tumble && ImGui::IsMouseDown(ImGuiMouseButton_Middle) && !blenderNav) nav = View3DState::Nav::Dolly;
+            if (graphNav && ImGui::IsMouseDown(ImGuiMouseButton_Middle)) {
+                if (io.KeyCtrl) nav = View3DState::Nav::Tumble;
+                else if (ImGui::IsMouseDown(ImGuiMouseButton_Left)) nav = View3DState::Nav::Dolly;
+                else nav = app.middleDragZooms ? View3DState::Nav::Dolly : View3DState::Nav::Track;
+            }
             if (!v.camNode.empty()) toPersp(s, v);
             int oi = orthoIndex(s.view);
             if (oi >= 0) {
@@ -1483,6 +1530,7 @@ void drawViewer3DPane(App& app, UiState& ui, ImVec2 p0, ImVec2 size, bool intera
             } else if (nav == View3DState::Nav::Track) {
                 double k = s.dist / (s.focal / 36.0 * size.x);
                 M3 R = lookRotation(-orbitOffset(s));
+                if (gZUp) R = zUpTurn() * R;
                 V3 d = R * V3(-dx * k, dy * k, 0);
                 for (int i = 0; i < 3; ++i) s.coi[i] += d[i];
             } else {
@@ -1811,6 +1859,7 @@ void drawViewer3DPane(App& app, UiState& ui, ImVec2 p0, ImVec2 size, bool intera
     job->fh = std::max(1, (int)std::lround(size.y * job->fbs));
     job->display = s.display;
     job->grid = s.showGrid;
+    job->zUp = gZUp;
     for (auto& o : sd.objects) {
         if (!o.mesh || !o.mesh->triangles()) continue;
         JobObj jo;
@@ -2208,15 +2257,15 @@ bool viewer3DHotkeys(App& app, UiState& ui) {
     auto key = [&](ImGuiKey k, bool shift = false) {
         return !io.KeyCtrl && !io.KeyAlt && io.KeyShift == shift && ImGui::IsKeyPressed(k, false);
     };
-    if (key(ImGuiKey_Q)) { s.tool = View3DState::Tool::Select; return true; }
-    if (key(ImGuiKey_W)) { s.tool = View3DState::Tool::Move; return true; }
-    if (key(ImGuiKey_E)) { s.tool = View3DState::Tool::Rotate; return true; }
-    if (key(ImGuiKey_R)) { s.tool = View3DState::Tool::Scale; return true; }
-    if (key(ImGuiKey_L)) { s.localSpace = !s.localSpace; return true; }
-    if (key(ImGuiKey_V)) { s.quad = !s.quad; return true; }
+    if (keymap::act("v3d.select")) { s.tool = View3DState::Tool::Select; return true; }
+    if (keymap::act("v3d.move")) { s.tool = View3DState::Tool::Move; return true; }
+    if (keymap::act("v3d.rotate")) { s.tool = View3DState::Tool::Rotate; return true; }
+    if (keymap::act("v3d.scale")) { s.tool = View3DState::Tool::Scale; return true; }
+    if (keymap::act("v3d.local")) { s.localSpace = !s.localSpace; return true; }
+    if (keymap::act("v3d.quad")) { s.quad = !s.quad; return true; }
     if (Node* st = scene3dTarget(app)) {  // a Scene3D: P points, C card, Delete the edited card
-        if (key(ImGuiKey_P)) { s.tool = View3DState::Tool::Points; return true; }
-        if (key(ImGuiKey_C)) { s.tool = View3DState::Tool::Card; return true; }
+        if (keymap::act("v3d.points")) { s.tool = View3DState::Tool::Points; return true; }
+        if (keymap::act("v3d.card")) { s.tool = View3DState::Tool::Card; return true; }
         if (key(ImGuiKey_Escape) && !st->ui.value("pts", json::array()).empty()) { st->ui["pts"] = json::array(); return true; }
         if ((key(ImGuiKey_Delete) || key(ImGuiKey_Backspace)) && !editedCard(st).empty()) {
             const std::string nm = st->name, card = editedCard(st);
@@ -2238,14 +2287,14 @@ bool viewer3DHotkeys(App& app, UiState& ui) {
         if (key(ImGuiKey_3)) { runNodeButton(app, ui, et, "mesh_mode_face"); return true; }
         if (key(ImGuiKey_X) || key(ImGuiKey_Delete)) { runNodeButton(app, ui, et, "mesh_delete"); return true; }
     }
-    if (key(ImGuiKey_4)) { s.display = 4; return true; }
-    if (key(ImGuiKey_5)) { s.display = 5; return true; }
-    if (key(ImGuiKey_6)) { s.display = 6; return true; }
-    if (key(ImGuiKey_Equal) || key(ImGuiKey_KeypadAdd) || key(ImGuiKey_Equal, true)) {
+    if (keymap::act("v3d.wireframe")) { s.display = 4; return true; }
+    if (keymap::act("v3d.shaded")) { s.display = 5; return true; }
+    if (keymap::act("v3d.textured")) { s.display = 6; return true; }
+    if (keymap::act("v3d.manip_bigger")) {
         s.manipSize = std::min(5.0f, s.manipSize * 1.25f);
         return true;
     }
-    if (key(ImGuiKey_Minus) || key(ImGuiKey_KeypadSubtract)) {
+    if (keymap::act("v3d.manip_smaller")) {
         s.manipSize = std::max(0.2f, s.manipSize / 1.25f);
         return true;
     }
@@ -2276,13 +2325,14 @@ bool viewer3DHotkeys(App& app, UiState& ui) {
         });
         app.message("key set on frame " + std::to_string((int)std::lround(f)));
     };
-    if (key(ImGuiKey_S)) { setKeys({"translate", "rotate", "scaling"}); return true; }
-    if (key(ImGuiKey_W, true)) { setKeys({"translate"}); return true; }
-    if (key(ImGuiKey_E, true)) { setKeys({"rotate"}); return true; }
-    if (key(ImGuiKey_R, true)) { setKeys({"scaling"}); return true; }
+    if (keymap::act("v3d.key_all")) { setKeys({"translate", "rotate", "scaling"}); return true; }
+    if (keymap::act("v3d.key_translate")) { setKeys({"translate"}); return true; }
+    if (keymap::act("v3d.key_rotate")) { setKeys({"rotate"}); return true; }
+    if (keymap::act("v3d.key_scale")) { setKeys({"scaling"}); return true; }
     // framing
-    if (key(ImGuiKey_F) || key(ImGuiKey_A)) {
-        bool selOnly = key(ImGuiKey_F);
+    const bool frameSel = keymap::act("v3d.frame_selected");
+    if (frameSel || keymap::act("v3d.frame_all")) {
+        bool selOnly = frameSel;
         auto sd = geo::viewerScene(*app.comp, app.node(app.viewed), app.frame, &app.uiEngine());
         V3 lo(1e300, 1e300, 1e300), hi(-1e300, -1e300, -1e300);
         bool any = false;

@@ -4,12 +4,17 @@
 // app's theme (the accent is the timeline's orange).
 #pragma once
 
+#include <initializer_list>
 #include <string>
 #include <vector>
 
 #include "imgui.h"
 
 namespace strata::ui::kit {
+
+// Right-click menu for the text field just drawn (#99): cut / copy / paste / copy all / clear.
+// `text` is the field's value; true when the menu changed it (apply it as an edit).
+bool textMenu(std::string& text);
 
 // The knob label column (scales with the font).
 float labelWidth();
@@ -50,6 +55,9 @@ bool iconButton(const char* id, Icon icon, bool on = false, const char* tip = nu
 bool beginCard(const char* id, const char* title);
 void endCard();
 bool inCard();
+// Call before a row of dialog buttons (OK, Cancel ...): with Look::buttonsRight it moves the cursor
+// so the row ends at the window's right edge. Each button is at least minWidth wide.
+void dialogButtons(std::initializer_list<const char*> labels, float minWidth = 0);
 // A thin line across the panel.
 void separator();
 

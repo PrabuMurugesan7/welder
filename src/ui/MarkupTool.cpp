@@ -23,6 +23,7 @@
 #include "core/Engine.h"
 #include "io/ImageIO.h"
 #include "nodes/Markup.h"
+#include "nodes/NodeUtils.h"
 
 namespace strata::ui {
 
@@ -30,14 +31,16 @@ namespace fs = std::filesystem;
 
 namespace {
 
-enum class Tool { Select, Paint, Box, Circle, Text };
-const char* kToolNames[] = {"Select", "Paint", "Box", "Circle", "Text"};
+enum class Tool { Select, Paint, Box, Circle, Text, Line, Arrow };
+constexpr int kToolCount = 7;
+const char* kToolNames[] = {"Select", "Paint", "Box", "Circle", "Text", "Line", "Arrow"};
 
 // The settings new items get (for the session, shared by every Markup).
 struct Brush {
     float color[4] = {1.0f, 0.15f, 0.1f, 1.0f};
     float strokeWidth = 6, shapeWidth = 4, textSize = 60;
     bool fill = false;
+    bool thisFrame = false;  // new items on the current frame only (#166)
 };
 
 struct MarkupState {
@@ -57,6 +60,7 @@ struct MarkupState {
     char textBuf[1024] = "";
     // edits are queued: until the comp's revision moves on, the node doesn't have the item just added
     uint64_t pendingRev = ~0ull;
+    double frame = 0;  // the frame shown (items on another frame only are left alone)
 };
 
 Brush gBrush;
@@ -123,7 +127,7 @@ bool rectOf(const json& it, double r[4]) {
 // Whether a click at `mouse` (screen) picks the item: on its line (a stroke, an outline), inside
 // it (a filled shape, a text) or, for the selected item, anywhere in its bounds.
 bool hitItem(const json& it, ImVec2 mouse, const ViewXf& xf, bool selected) {
-    if (!it.is_object() || !it.value("visible", true)) return false;
+    if (!it.is_object() || !it.value("visible", true) || !markup::onFrame(it, gM.frame)) return false;
     const std::string kind = it.value("kind", "");
     const double tol = std::max(7.0, it.value("width", 4.0) * xf.zoom / 2 + 4);
     auto b = markup::itemBounds(it);
@@ -198,6 +202,7 @@ json newItem(const std::string& kind, const json& items) {
         it["fill"] = gBrush.fill;
     }
     if (kind == "text") it["size"] = r2(gBrush.textSize);
+    if (gBrush.thisFrame) it["frame"] = std::llround(gM.frame);
     return it;
 }
 
@@ -299,7 +304,9 @@ void setSaveSettings(App& app, Node* n, const json& s) {
     n->ui["markup_save"] = s;  // (shown at once; the queued edit keeps undo / save in step)
 }
 
-// The file a first save suggests: next to the comp, "<comp>_<node>_<frame>.<ext>".
+// The file a first save suggests: next to the comp, "<comp>_<node>.####.<ext>" - the comp's name
+// carries its version, and #### becomes the frame each save is made on, so stills from different
+// frames don't replace each other (#166).
 std::string defaultSavePath(App& app, Node* n, const std::string& type) {
     fs::path dir;
     std::string stem = "untitled";
@@ -315,9 +322,7 @@ std::string defaultSavePath(App& app, Node* n, const std::string& type) {
 #endif
                    ))
         dir = h;
-    char fr[32];
-    std::snprintf(fr, sizeof fr, "%04d", (int)std::floor(app.frame + 0.5));
-    return (dir / (stem + "_" + n->name + "_" + fr + extOf(type))).string();
+    return (dir / (stem + "_" + n->name + ".####" + extOf(type))).string();
 }
 
 std::string withExt(const std::string& path, const std::string& type) {
@@ -403,7 +408,7 @@ void drawMarkupToolbar(App& app, UiState&) {
     if (!n) return;
     syncNode(app, n);
     ImGui::PushID("markup_tools");
-    for (int t = 0; t < 5; ++t) {
+    for (int t = 0; t < kToolCount; ++t) {
         if (t) ImGui::SameLine(0, 2);
         const bool on = (int)gM.tool == t;
         if (on) ImGui::PushStyleColor(ImGuiCol_Button, ImGui::ColorConvertU32ToFloat4(kit::accent()));
@@ -444,6 +449,10 @@ void drawMarkupToolbar(App& app, UiState&) {
         ImGui::SameLine(0, 10);
         if (ImGui::Checkbox("fill", &gBrush.fill)) setSelected(app, n, "fill", gBrush.fill, true);
     }
+    ImGui::SameLine(0, 10);
+    ImGui::Checkbox("this frame only", &gBrush.thisFrame);
+    if (ImGui::IsItemHovered())
+        ImGui::SetTooltip("New notes go on the current frame only, so each frame can have its own.\nOff: they show on every frame.");
     if (hasSel) {
         ImGui::SameLine(0, 14);
         ImGui::TextDisabled("%s", items[gM.sel].value("name", "").c_str());
@@ -463,6 +472,7 @@ void drawMarkupViewer(App& app, UiState&, ImDrawList* dl, ImVec2 p0, ImVec2 p1, 
     }
     syncNode(app, n);
     gLastXf = xf;
+    gM.frame = app.frame;
     ImGuiIO& io = ImGui::GetIO();
     const ImVec2 mouse = io.MousePos;
     const bool inside = mouse.x >= p0.x && mouse.y >= p0.y && mouse.x < p1.x && mouse.y < p1.y;
@@ -512,6 +522,8 @@ void drawMarkupViewer(App& app, UiState&, ImDrawList* dl, ImVec2 p0, ImVec2 p1, 
                     break;
                 case Tool::Box:
                 case Tool::Circle:
+                case Tool::Line:
+                case Tool::Arrow:
                     gM.drag = MarkupState::Drag::Shape;
                     gM.start = gM.last = mi;
                     break;
@@ -561,6 +573,31 @@ void drawMarkupViewer(App& app, UiState&, ImDrawList* dl, ImVec2 p0, ImVec2 p1, 
         }
         case MarkupState::Drag::Shape: {
             ImVec2 b = mi;
+            if (gM.tool == Tool::Line || gM.tool == Tool::Arrow) {  // a straight line (Shift: 45 degree steps)
+                if (io.KeyShift) {
+                    const float dx = b.x - gM.start.x, dy = b.y - gM.start.y, len = std::hypot(dx, dy);
+                    const float a = std::round(std::atan2(dy, dx) / 0.78539816f) * 0.78539816f;
+                    b = ImVec2(gM.start.x + len * std::cos(a), gM.start.y + len * std::sin(a));
+                }
+                json it = newItem("stroke", items);
+                it["points"] = {{r2(gM.start.x), r2(gM.start.y)}, {r2(b.x), r2(b.y)}};
+                if (gM.tool == Tool::Arrow) it["arrow"] = true;
+                std::vector<ImVec2> sp;
+                for (auto& p : markup::strokePoints(it)) sp.push_back(xf.toScreen(p[0], p[1]));
+                const float w = std::max(1.0f, gBrush.strokeWidth * xf.zoom);
+                if (sp.size() > 1) dl->AddPolyline(sp.data(), (int)sp.size(), brushCol, 0, w);
+                if (!down) {
+                    gM.drag = MarkupState::Drag::None;
+                    const ImVec2 s0 = xf.toScreen(gM.start.x, gM.start.y);
+                    if (std::hypot(mouse.x - s0.x, mouse.y - s0.y) >= 3) addItem(app, n, it);
+                    else {
+                        const int hit = pick(items, mouse, xf, gM.sel);
+                        setSel(hit);
+                        if (hit >= 0) brushFromItem(items[hit]);
+                    }
+                }
+                break;
+            }
             if (io.KeyShift) {  // square / round
                 const float d = std::max(std::fabs(b.x - gM.start.x), std::fabs(b.y - gM.start.y));
                 b = ImVec2(gM.start.x + (b.x >= gM.start.x ? d : -d), gM.start.y + (b.y >= gM.start.y ? d : -d));
@@ -685,6 +722,8 @@ void drawMarkupViewer(App& app, UiState&, ImDrawList* dl, ImVec2 p0, ImVec2 p1, 
                        : gM.tool == Tool::Paint  ? "MARKUP paint: drag to draw"
                        : gM.tool == Tool::Box    ? "MARKUP box: drag (Shift: square)"
                        : gM.tool == Tool::Circle ? "MARKUP circle: drag (Shift: round)"
+                       : gM.tool == Tool::Line   ? "MARKUP line: drag (Shift: 45 degree steps)"
+                       : gM.tool == Tool::Arrow  ? "MARKUP arrow: drag from tail to tip (Shift: 45 degree steps)"
                                                  : "MARKUP text: click where it goes and type (click a text to retype it)";
     dl->AddText(ImVec2(p0.x + 10, p1.y - 22), IM_COL32(255, 170, 150, 255), hint);
     dl->PopClipRect();
@@ -710,7 +749,7 @@ bool markupHotkeys(App& app, UiState&) {
 // UI tests (STRATA_TEST_MARKUP): where an image position is on screen, pick a tool by name.
 ImVec2 markupTestScreen(double x, double y) { return gLastXf.toScreen(x, y); }
 void markupTestTool(const std::string& name) {
-    for (int t = 0; t < 5; ++t)
+    for (int t = 0; t < kToolCount; ++t)
         if (name == kToolNames[t]) gM.tool = (Tool)t;
 }
 int markupTestSelected() { return gM.sel; }
@@ -749,10 +788,15 @@ void drawMarkupPanel(App& app, UiState& ui, Node* n) {
             if (t.size() > 24) t = t.substr(0, 24) + "...";
             label += "  \"" + t + "\"";
         }
+        const bool elsewhere = !markup::onFrame(it, app.frame);
+        if (it.contains("frame") && it["frame"].is_number()) label += "  (frame " + std::to_string((long long)std::llround(it["frame"].get<double>())) + ")";
+        if (elsewhere) ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
         if (ImGui::Selectable(label.c_str(), gM.sel == i)) {
+            if (elsewhere) app.frame = std::llround(it["frame"].get<double>());  // (go to its frame)
             gM.sel = i;
             brushFromItem(it);
         }
+        if (elsewhere) ImGui::PopStyleColor();
         ImGui::PopID();
     }
 
@@ -925,6 +969,7 @@ void drawMarkupPanel(App& app, UiState& ui, Node* n) {
             s["file"] = std::string(pbuf);
             setSaveSettings(app, n, s);
         }
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("#### (or %%04d) in the name becomes the frame number when saving");
         ImGui::SameLine();
         if (ImGui::Button("Browse")) {
             App* ap = &app;
@@ -948,7 +993,7 @@ void drawMarkupPanel(App& app, UiState& ui, Node* n) {
     }
     {
         std::error_code ec;
-        if (fs::exists(fs::path(file), ec)) ImGui::TextDisabled("%*s(this file exists: saving replaces it)", 0, "");
+        if (fs::exists(fs::path(expandFramePattern(file, (int)std::floor(app.frame + 0.5))), ec)) ImGui::TextDisabled("%*s(this file exists: saving replaces it)", 0, "");
     }
     kit::skipLabel();
     ImGui::PushStyleColor(ImGuiCol_Button, ImGui::ColorConvertU32ToFloat4(kit::accent()));
@@ -962,7 +1007,8 @@ void drawMarkupPanel(App& app, UiState& ui, Node* n) {
             s["file"] = file;
             setSaveSettings(app, n, s);
         }
-        if (markupSaveImage(app, name, sc, file, &err)) app.message("saved " + file);
+        const std::string out = expandFramePattern(file, (int)std::floor(app.frame + 0.5));  // #### / %04d: this frame
+        if (markupSaveImage(app, name, sc, out, &err)) app.message("saved " + out);
         else app.message("Save image failed: " + err);
     }
 }

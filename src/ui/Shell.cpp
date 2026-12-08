@@ -8,9 +8,11 @@
 #include <optional>
 #include <functional>
 #include <future>
+#include <set>
 #include <sstream>
 
 #include "AudioPlayer.h"
+#include "Keymap.h"
 #include "Panels.h"
 #include "McpService.h"
 #include "ScriptRunner.h"
@@ -334,6 +336,7 @@ void drawSaveWorkspace(App& app, UiState& ui) {
     if (ImGui::IsWindowAppearing()) ImGui::SetKeyboardFocusHere();
     const bool enter = ImGui::InputText("name", name, sizeof(name), ImGuiInputTextFlags_EnterReturnsTrue);
     if (workspaceSaved(slot)) ImGui::TextColored(ImVec4(1, 0.75f, 0.3f, 1), "Replaces \"%s\"", workspaceName(slot).c_str());
+    kit::dialogButtons({"Save", "Cancel"});
     if (ImGui::Button("Save") || enter) {
         std::string err;
         const std::string nm = name[0] ? name : "Workspace " + std::to_string(slot);
@@ -377,8 +380,8 @@ void drawMenuBar(App& app, UiState& ui) {
     }
     if (!ImGui::BeginMainMenuBar()) return;
     if (ImGui::BeginMenu("File")) {
-        if (ImGui::MenuItem("New", "Ctrl+N")) ui.dropOpenComp = kNewComp;  // (asks about unsaved changes)
-        if (ImGui::MenuItem("Open...", "Ctrl+O")) doOpen(app, ui);
+        if (ImGui::MenuItem("New", keymap::label("global.new"))) ui.dropOpenComp = kNewComp;  // (asks about unsaved changes)
+        if (ImGui::MenuItem("Open...", keymap::label("global.open"))) doOpen(app, ui);
         if (ImGui::BeginMenu("Open Recent", !app.recentFiles.empty())) {
             const std::vector<std::string> recent = app.recentFiles;  // a pick changes the list
             for (size_t i = 0; i < recent.size(); ++i) {
@@ -414,30 +417,32 @@ void drawMenuBar(App& app, UiState& ui) {
         }
         if (ImGui::MenuItem("Export .nk Script...")) doExportNk(app, ui);
         ImGui::Separator();
-        if (ImGui::MenuItem("Save", "Ctrl+S")) doSave(app, ui);
-        if (ImGui::MenuItem("Save As...", "Ctrl+Shift+S")) doSaveAs(app, ui);
-        if (ImGui::MenuItem("Save Incremental", "Alt+Shift+S")) doSaveIncremental(app, ui);
+        if (ImGui::MenuItem("Save", keymap::label("global.save"))) doSave(app, ui);
+        if (ImGui::MenuItem("Save As...", keymap::label("global.save_as"))) doSaveAs(app, ui);
+        if (ImGui::MenuItem("Save Incremental", keymap::label("global.save_incremental"))) doSaveIncremental(app, ui);
         if (ImGui::IsItemHovered()) ImGui::SetTooltip("Save as the next version: _v001 -> _v002 (asks if that one exists)");
         ImGui::Separator();
-        if (ImGui::MenuItem("Close Comp", "Ctrl+W")) ui.dropOpenComp = kNewComp;
-        if (ImGui::MenuItem("Quit", "Ctrl+Q")) ui.requestQuit = true;
+        if (ImGui::MenuItem("Close Comp", keymap::label("global.close"))) ui.dropOpenComp = kNewComp;
+        if (ImGui::MenuItem("Quit", keymap::label("global.quit"))) ui.requestQuit = true;
         ImGui::EndMenu();
     }
     if (ImGui::BeginMenu("Edit")) {
-        if (ImGui::MenuItem("Undo", "Ctrl+Z", false, app.canUndo())) app.undo();
-        if (ImGui::MenuItem("Redo", "Ctrl+Y", false, app.canRedo())) app.redo();
+        if (ImGui::MenuItem("Undo", keymap::label("global.undo"), false, app.canUndo())) app.undo();
+        if (ImGui::MenuItem("Redo", keymap::label("global.redo"), false, app.canRedo())) app.redo();
         ImGui::Separator();
-        if (ImGui::MenuItem("Cut", "Ctrl+X", false, !app.selection.empty())) graphCopy(app, true);
-        if (ImGui::MenuItem("Copy", "Ctrl+C", false, !app.selection.empty())) graphCopy(app, false);
-        if (ImGui::MenuItem("Paste", "Ctrl+V")) graphPaste(app, ui);
-        if (ImGui::MenuItem("Duplicate", "Alt+C", false, !app.selection.empty())) graphDuplicate(app, false);
-        if (ImGui::MenuItem("Delete", "Delete", false, !app.selection.empty())) graphDelete(app);
+        if (ImGui::MenuItem("Cut", keymap::label("graph.cut"), false, !app.selection.empty())) graphCopy(app, true);
+        if (ImGui::MenuItem("Copy", keymap::label("graph.copy"), false, !app.selection.empty())) graphCopy(app, false);
+        if (ImGui::MenuItem("Paste", keymap::label("graph.paste"))) graphPaste(app, ui);
+        if (ImGui::MenuItem("Duplicate", keymap::label("graph.duplicate"), false, !app.selection.empty())) graphDuplicate(app, false);
+        if (ImGui::MenuItem("Delete", keymap::label("graph.delete"), false, !app.selection.empty())) graphDelete(app);
         ImGui::Separator();
-        if (ImGui::MenuItem("Select All", "Ctrl+A"))
+        if (ImGui::MenuItem("Select All", keymap::label("graph.select_all")))
             for (auto& n : app.comp->nodes) app.selection.insert(n->name);
         ImGui::Separator();
-        if (ImGui::MenuItem("Project Settings...", "S")) app.openPanel(App::kProjectPanel);
-        if (ImGui::MenuItem("Preferences...", "Shift+S")) ui.showPrefs = true;
+        if (ImGui::MenuItem("Project Settings...", keymap::label("graph.project_settings"))) app.openPanel(App::kProjectPanel);
+        if (ImGui::MenuItem("Preferences...", keymap::label("global.preferences"))) ui.showPrefs = true;
+        if (ImGui::MenuItem("Display and playback preferences...")) ui.showDisplayPrefs = true;
+        if (ImGui::MenuItem("Keyboard Shortcuts...")) ui.showShortcuts = true;
         ImGui::EndMenu();
     }
     if (ImGui::BeginMenu("Workspace")) {
@@ -486,7 +491,9 @@ void drawMenuBar(App& app, UiState& ui) {
             if (ImGui::MenuItem(ch[i], keys[i], ui.viewer.channel == i)) ui.viewer.channel = i;
         ImGui::MenuItem("Matte Overlay", "M", &ui.viewer.matte);
         ImGui::Separator();
-        if (ImGui::MenuItem("Fit", "F")) ui.viewer.fitPending = true;
+        if (ImGui::MenuItem("Fit", keymap::label("viewer.fit"))) ui.viewer.fitPending = true;
+        if (ImGui::MenuItem("Cinema Mode", keymap::label("global.cinema"))) ui.toggleCinema = true;
+        if (ImGui::MenuItem("Edit Mode", nullptr, ui.editMode)) toggleEditMode(app, ui);
         bool paused = app.viewPaused;
         if (ImGui::MenuItem("Pause", "P", paused)) {
             app.viewPaused = !paused;
@@ -543,12 +550,12 @@ void drawMenuBar(App& app, UiState& ui) {
         ImGui::EndMenu();
     }
     if (ImGui::BeginMenu("Render")) {
-        if (ImGui::MenuItem("Render All...", "F5")) openRenderDialog(app, ui, false);
-        if (ImGui::MenuItem("Render Selected...", "F7")) openRenderDialog(app, ui, true);
+        if (ImGui::MenuItem("Render All...", keymap::label("global.render_all"))) openRenderDialog(app, ui, false);
+        if (ImGui::MenuItem("Render Selected...", keymap::label("global.render_selected"))) openRenderDialog(app, ui, true);
         ImGui::Separator();
         bool pm = app.comp->project.proxyMode;
-        if (ImGui::MenuItem("Proxy Mode", "Ctrl+P", pm)) app.edit([pm](Comp& c) { c.project.proxyMode = !pm; });
-        if (ImGui::MenuItem("Clear Buffers", "F12")) app.clearCaches();
+        if (ImGui::MenuItem("Proxy Mode", keymap::label("global.proxy"), pm)) app.edit([pm](Comp& c) { c.project.proxyMode = !pm; });
+        if (ImGui::MenuItem("Clear Buffers", keymap::label("global.clear_caches"))) app.clearCaches();
         if (ImGui::BeginMenu("Disk Cache")) {
             DiskCache* dc = app.diskCache();
             if (dc) {
@@ -598,7 +605,7 @@ void drawMenuBar(App& app, UiState& ui) {
             if (found.empty()) app.message("Welder-Manual.html isn't next to Welder (build it with tools/build_manual.py)");
             else ml::openFolder(found);
         }
-        if (ImGui::MenuItem("Keyboard Shortcuts")) ui.showShortcuts = true;
+        if (ImGui::MenuItem("Keyboard Shortcuts...")) ui.showShortcuts = true;
         ImGui::Separator();
         if (ImGui::MenuItem("Report a Bug...")) ml::openFolder(update::kNewIssuePage);
         if (ImGui::IsItemHovered()) ImGui::SetTooltip("Opens Welder's issue page on GitHub (Welder %s)", STRATA_VERSION);
@@ -922,6 +929,1075 @@ void drawMessages(App& app, UiState& ui) {
 
 // ------------------------------------------------------------------ dialogs
 
+// ------------------------------------------------------------------ preferences
+
+namespace {
+
+uintmax_t folderBytes(const fs::path& p) {
+    uintmax_t n = 0;
+    std::error_code ec;
+    for (auto it = fs::recursive_directory_iterator(p, fs::directory_options::skip_permission_denied, ec);
+         !ec && it != fs::recursive_directory_iterator(); it.increment(ec)) {
+        std::error_code ec2;
+        if (it->is_regular_file(ec2)) n += it->file_size(ec2);
+    }
+    return n;
+}
+
+std::string gbText(uintmax_t b) {
+    char s[32];
+    if (b < (uintmax_t)1 << 30) std::snprintf(s, sizeof s, "%.0f MB", b / 1048576.0);
+    else std::snprintf(s, sizeof s, "%.1f GB", b / 1073741824.0);
+    return s;
+}
+
+void emptyFolder(const fs::path& p) {
+    std::error_code ec;
+    for (auto& e : fs::directory_iterator(p, ec)) fs::remove_all(e.path(), ec);
+}
+
+}  // namespace
+
+// ------------------------------------------------------------------ dev mode
+// Preferences > Dev mode: a PR's or main's CI build swapped into this install (core/DevMode.h).
+static void drawDevMode(App& app, UiState& ui) {
+    ImGui::SeparatorText("Dev mode");
+    ImGui::TextWrapped("Try a fix before it's released. GitHub builds every pull request and every change to main; dev mode "
+                       "downloads that build, checks it against GitHub's SHA-256, and swaps in only the files that differ. "
+                       "Revert puts this release's own files back.");
+    if (devmode::artifactName().empty()) {
+        ImGui::TextDisabled("(Windows and Linux only: GitHub builds the Mac version only for releases)");
+        return;
+    }
+    if (app.devRoot.empty()) {
+        ImGui::TextDisabled("(only for Welder unpacked from a release zip: this one runs from %s)", app.exeDir.c_str());
+        return;
+    }
+    static devmode::Installed cur;
+    static bool loaded = false, restartNeeded = false;
+    static int tokenState = -1;  // -1 not looked at yet, 0 none, 1 saved
+    static char tokBuf[256] = {}, srcBuf[256] = {};
+    if (!loaded) {
+        cur = devmode::loadInstalled(app.devRoot);
+        loaded = true;
+    }
+    if (tokenState < 0) tokenState = devmode::loadToken().empty() ? 0 : 1;
+    const ImVec4 warn(1.0f, 0.75f, 0.3f, 1.0f), bad(1.0f, 0.45f, 0.4f, 1.0f);
+    auto restartButton = [&] {
+        if (ImGui::Button("Restart Welder")) {
+            app.restartAfterQuit = true;
+            ui.requestQuit = true;  // (unsaved changes are asked about first)
+            ImGui::CloseCurrentPopup();
+        }
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Closes Welder (asking about unsaved changes) and opens it again with this comp");
+    };
+
+    // what's installed
+    if (cur.active()) {
+        ImGui::Text("Installed: %s", cur.label().c_str());
+        if (!cur.title.empty()) ImGui::TextWrapped("%s", cur.title.c_str());
+        ImGui::TextDisabled("on top of Welder %s, since %s (%d file%s)", cur.baseVersion.c_str(), cur.appliedAt.c_str(),
+                            (int)cur.files.size(), cur.files.size() == 1 ? "" : "s");
+        if (cur.requirementsChanged)
+            ImGui::TextColored(warn, "The AI nodes' Python packages changed: run bin\\ml\\setup-ml.bat again (Machine Learning panel > Setup).");
+        if (ImGui::Button(("Revert to Welder " + cur.baseVersion).c_str())) {
+            std::string err;
+            const bool program = std::any_of(cur.files.begin(), cur.files.end(),
+                                             [](const devmode::Installed::File& x) { return !devmode::liveFile(x.path); });
+            if (devmode::revert(app.devRoot, &err)) {
+                app.message("Dev mode: the files of Welder " + cur.baseVersion + " are back" +
+                            (program ? "; restart Welder to finish" : ""));
+                ml::stopWorker();  // the next AI job starts the release's worker
+                restartNeeded = program;
+                if (!program) app.devLabel.clear();
+            } else {
+                app.message("error: dev mode revert: " + err + " (close Welder and run .dev\\revert.bat)");
+            }
+            cur = devmode::loadInstalled(app.devRoot);
+        }
+        if (ImGui::IsItemHovered())
+            ImGui::SetTooltip("Puts back the files dev mode replaced. If Welder won't start after a dev build,\n"
+                              "Welder-safe-mode.bat offers the same (or run .dev\\revert.bat in the Welder folder).");
+        if (!cur.runUrl.empty()) {
+            ImGui::SameLine();
+            if (ImGui::Button("Open CI run")) ml::openFolder(cur.runUrl);
+        }
+    }
+    if (restartNeeded) {
+        ImGui::TextColored(warn, "Restart Welder to use the new files.");
+        ImGui::SameLine();
+        restartButton();
+    }
+
+    // the token
+    kit::rowLabel("GitHub token");
+    if (devmode::tokenFromEnv()) {
+        ImGui::TextDisabled("from WELDER_GITHUB_TOKEN");
+    } else if (tokenState == 1) {
+        ImGui::TextUnformatted("saved");
+        ImGui::SameLine();
+        if (ImGui::SmallButton("Remove")) {
+            devmode::saveToken("", nullptr);
+            tokenState = -1;
+        }
+    } else {
+        const float bw = ImGui::CalcTextSize("Get a token...").x + ImGui::GetStyle().FramePadding.x * 2;
+        ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x - bw * 2 - ImGui::GetStyle().ItemSpacing.x * 2);
+        const bool enter = ImGui::InputTextWithHint("##devtok", "ghp_...", tokBuf, sizeof tokBuf,
+                                                    ImGuiInputTextFlags_Password | ImGuiInputTextFlags_EnterReturnsTrue);
+        ImGui::SameLine();
+        if ((ImGui::Button("Save", ImVec2(bw, 0)) || enter) && tokBuf[0]) {
+            std::string err;
+            if (devmode::saveToken(tokBuf, &err)) app.message("Dev mode: token saved");
+            else app.message("error: " + err);
+            std::memset(tokBuf, 0, sizeof tokBuf);
+            tokenState = -1;
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("Get a token...", ImVec2(bw, 0))) ml::openFolder(devmode::kNewTokenPage);
+        if (ImGui::IsItemHovered())
+            ImGui::SetTooltip("GitHub asks for a token with Actions access to download builds, even from a public repository.\n"
+                              "Opens GitHub's form for a fine-grained token: under Repository access pick Only select\n"
+                              "repositories > " WELDER_GITHUB_REPO ", check Permissions > Actions is Read-only, then Generate.\n"
+                              "(A classic token with the repo scope works too; one with no scopes is refused.)\n"
+                              "Welder keeps it in its settings folder, encrypted for your Windows account.");
+    }
+
+    // what to install
+    auto& f = app.devFetcher;
+    const auto st = f.state();
+    kit::rowLabel("build of");
+    ImGui::BeginDisabled(st == devmode::Fetcher::State::Busy || st == devmode::Fetcher::State::Ready);
+    const float fw = ImGui::CalcTextSize("Find build").x + ImGui::GetStyle().FramePadding.x * 2;
+    ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x - fw - ImGui::GetStyle().ItemSpacing.x);
+    const bool go = ImGui::InputTextWithHint("##devsrc", "a PR (157), main, or a commit", srcBuf, sizeof srcBuf,
+                                             ImGuiInputTextFlags_EnterReturnsTrue);
+    ImGui::SameLine();
+    const devmode::Source src = devmode::parseSource(srcBuf);
+    ImGui::BeginDisabled(src.kind == devmode::Source::None);
+    if (ImGui::Button("Find build", ImVec2(fw, 0)) || (go && src.kind != devmode::Source::None))
+        f.start(src, app.devRoot, STRATA_VERSION);
+    ImGui::EndDisabled();
+    ImGui::EndDisabled();
+    if (srcBuf[0] && src.kind == devmode::Source::None) ImGui::TextDisabled("(a PR number or link, \"main\", or a commit)");
+
+    if (st == devmode::Fetcher::State::Busy) {
+        ImGui::TextUnformatted(f.step().c_str());
+        const double p = f.progress();
+        if (p >= 0) ImGui::ProgressBar((float)p, ImVec2(-1, 0));
+        if (ImGui::Button("Cancel##dev")) f.cancel();
+    } else if (st == devmode::Fetcher::State::Failed) {
+        ImGui::PushTextWrapPos(0);
+        ImGui::TextColored(bad, "%s", f.error().c_str());
+        ImGui::PopTextWrapPos();
+        if (ImGui::Button("OK##devfail")) {
+            f.reset();
+            devmode::cleanup(app.devRoot);
+            tokenState = -1;
+        }
+    } else if (st == devmode::Fetcher::State::Ready) {
+        const devmode::Installed info = f.info();
+        const auto changes = f.changes();
+        ImGui::Text("%s @ %s", info.source.c_str(), info.sha.substr(0, 7).c_str());
+        if (!info.title.empty()) ImGui::TextWrapped("%s", info.title.c_str());
+        if (!info.runUrl.empty()) {
+            ImGui::SameLine();
+            if (ImGui::SmallButton("CI run")) ml::openFolder(info.runUrl);
+        }
+        bool done = false;
+        if (changes.empty()) {
+            ImGui::TextDisabled("Every file is the same as this install's: nothing to swap.");
+            done = ImGui::Button("OK##devsame");
+        } else {
+            ImGui::Text("%d file%s differ%s from this install:", (int)changes.size(), changes.size() == 1 ? "" : "s",
+                        changes.size() == 1 ? "s" : "");
+            const float h = ImGui::GetTextLineHeightWithSpacing() * std::min<float>(8.5f, (float)changes.size() + 0.5f);
+            if (ImGui::BeginChild("##devfiles", ImVec2(0, h), ImGuiChildFlags_Borders)) {
+                for (const auto& c : changes) ImGui::Text("%s %s", c.added ? "new " : "     ", c.path.c_str());
+            }
+            ImGui::EndChild();
+            if (info.needsRestart) ImGui::TextDisabled("Program files change: Welder uses them after a restart.");
+            else ImGui::TextDisabled("Only the AI worker / docs change: used from the next AI job, no restart.");
+            if (ImGui::Button("Install")) {
+                std::string err;
+                if (devmode::apply(app.devRoot, f.newRoot(), changes, info, &err)) {
+                    cur = devmode::loadInstalled(app.devRoot);
+                    ml::stopWorker();  // the next AI job starts the new worker
+                    if (cur.needsRestart) restartNeeded = true;
+                    else app.devLabel = cur.label();
+                    app.message("Dev mode: " + cur.label() + " installed" + (cur.needsRestart ? ": restart Welder to use it" : ""));
+                } else {
+                    app.message("error: dev mode: " + err);
+                    cur = devmode::loadInstalled(app.devRoot);
+                }
+                done = true;
+            }
+            ImGui::SameLine();
+            done |= ImGui::Button("Cancel##devready");
+        }
+        if (done) {
+            f.reset();
+            devmode::cleanup(app.devRoot);
+        }
+    }
+}
+
+// Preferences > Colours: the look (Look.h). Any change applies before the next frame and is saved.
+static void drawLookPrefs(App& app, UiState& ui) {
+    Look& l = look();
+    static std::string current;  // the user preset it came from ("" = a built-in theme)
+    static std::string err;
+    static bool saveLater = false;
+    bool changed = false;
+    const float fs = ImGui::GetFontSize();
+    auto rgbToVec = [](int v) { return ImVec4(((v >> 16) & 255) / 255.f, ((v >> 8) & 255) / 255.f, (v & 255) / 255.f, 1); };
+    // a colour swatch with a picker; v < 0 shows `shown` (the theme's own) until it's changed
+    auto colorEdit = [&](const char* id, int& v, ImU32 shown) {
+        const ImVec4 c = v >= 0 ? rgbToVec(v) : ImGui::ColorConvertU32ToFloat4(shown);
+        float f[3] = {c.x, c.y, c.z};
+        if (ImGui::ColorEdit3(id, f, ImGuiColorEditFlags_NoInputs | ImGuiColorEditFlags_NoLabel | ImGuiColorEditFlags_DisplayHex)) {
+            v = (std::clamp((int)std::lround(f[0] * 255), 0, 255) << 16) | (std::clamp((int)std::lround(f[1] * 255), 0, 255) << 8) |
+                std::clamp((int)std::lround(f[2] * 255), 0, 255);
+            changed = true;
+        }
+    };
+    auto resetButton = [&](const char* id, bool show, const std::function<void()>& reset) {
+        if (!show) return;
+        ImGui::SameLine(0, 4);
+        if (ImGui::SmallButton(id)) {
+            reset();
+            changed = true;
+        }
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Back to the theme's own");
+    };
+    auto check = [&](const char* label, bool& v, const char* tip) {
+        if (kit::checkbox(label, &v, tip)) changed = true;
+    };
+    auto choice = [&](const char* label, const char* id, std::string& v, std::initializer_list<std::pair<const char*, const char*>> opts,
+                      const char* tip = nullptr) {
+        kit::rowLabel(label, tip);
+        std::string preview = v;
+        for (auto& o : opts)
+            if (v == o.first) preview = o.second;
+        if (kit::beginCombo(id, preview.c_str(), fs * 12)) {
+            for (auto& o : opts)
+                if (ImGui::Selectable(o.second, v == o.first)) {
+                    v = o.first;
+                    changed = true;
+                }
+            ImGui::EndCombo();
+        }
+    };
+
+    ImGui::TextWrapped("Change any part of the look: start from a theme, adjust it, and save it as a preset to use again "
+                       "or share (presets are small .json files).");
+    ImGui::SeparatorText("Preset");
+    kit::rowLabel("start from");
+    {
+        const bool asBuilt = l == builtinLook(l.base);
+        std::string preview = current.empty() ? themeLabel(l.base) : current;
+        if (!asBuilt && current.empty()) preview += "  (changed)";
+        if (kit::beginCombo("##lookpreset", preview.c_str(), fs * 18)) {
+            ImGui::TextDisabled("Themes");
+            for (auto& t : themeNames())
+                if (ImGui::Selectable(themeLabel(t).c_str(), current.empty() && t == l.base && asBuilt)) {
+                    l = builtinLook(t);
+                    if (t == "linux") app.newNodeOnA = true;  // (its feel: the selected node into A)
+                    current.clear();
+                    changed = true;
+                }
+            const auto names = lookPresetNames();
+            if (!names.empty()) {
+                ImGui::Separator();
+                ImGui::TextDisabled("Your presets");
+                for (auto& nm : names)
+                    if (ImGui::Selectable(nm.c_str(), nm == current)) {
+                        err.clear();
+                        if (loadLookPreset(nm, &err)) current = nm, changed = true;
+                    }
+            }
+            ImGui::EndCombo();
+        }
+    }
+    ImGui::SameLine();
+    if (ImGui::Button("Save as...")) ImGui::OpenPopup("save_look");
+    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Save this look as a preset of your own");
+    ImGui::SameLine();
+    if (ImGui::Button("Import...")) {
+        ImGui::CloseCurrentPopup();  // the browser takes over; Preferences comes back after
+        UiState* u = &ui;
+        openFileDialog(ui, "Import a look", false, {".json"}, [&app, u](const std::string& p) {
+            std::string e;
+            const std::string nm = importLook(p, &e);
+            if (nm.empty()) app.message("error: " + e);
+            else {
+                current = nm;
+                app.message("look \"" + nm + "\" imported");
+            }
+            u->pendingLook = true;
+            app.themeName = look().base;
+            app.themeChosen = true;
+            app.saveSettings();
+            u->showDisplayPrefs = true;
+            u->prefsTab = 1;
+        });
+    }
+    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Use a look someone exported (.json); it's added to your presets");
+    ImGui::SameLine();
+    if (ImGui::Button("Export...")) {
+        ImGui::CloseCurrentPopup();
+        UiState* u = &ui;
+        openFileDialog(ui, "Export this look", true, {".json"}, [&app, u](const std::string& p) {
+            std::string e;
+            if (exportLook(p, &e)) app.message("look saved to " + p);
+            else app.message("error: " + e);
+            u->showDisplayPrefs = true;
+            u->prefsTab = 1;
+        });
+    }
+    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Save this look to a .json file to share");
+    ImGui::SameLine();
+    if (ImGui::Button("Reset")) {
+        l = builtinLook(l.base);
+        current.clear();
+        changed = true;
+    }
+    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Back to the theme as it comes");
+    if (!current.empty()) {
+        ImGui::SameLine();
+        if (ImGui::Button("Delete")) {
+            deleteLookPreset(current);
+            app.message("preset \"" + current + "\" deleted");
+            current.clear();
+        }
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Delete the preset \"%s\" (the look in use stays)", current.c_str());
+    }
+    if (ImGui::BeginPopup("save_look")) {
+        static char name[96] = "";
+        if (ImGui::IsWindowAppearing()) {
+            std::snprintf(name, sizeof name, "%s", current.empty() ? ("My " + themeLabel(l.base).substr(0, themeLabel(l.base).find(' '))).c_str()
+                                                                   : current.c_str());
+            ImGui::SetKeyboardFocusHere();
+        }
+        const bool enter = ImGui::InputText("name", name, sizeof name, ImGuiInputTextFlags_EnterReturnsTrue);
+        kit::dialogButtons({"Save", "Cancel"});
+        if (ImGui::Button("Save") || enter) {
+            err.clear();
+            if (saveLookPreset(name, &err)) {
+                current = name;
+                app.message(std::string("look saved as \"") + name + "\"");
+            }
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("Cancel") || ImGui::IsKeyPressed(ImGuiKey_Escape)) ImGui::CloseCurrentPopup();
+        ImGui::EndPopup();
+    }
+    if (!err.empty()) ImGui::TextColored(ImVec4(1, 0.5f, 0.4f, 1), "%s", err.c_str());
+
+    ImGui::SeparatorText("Interface");
+    kit::rowLabel("UI brightness", "The panels' grey. Fields, title bars and buttons keep their distance from it.");
+    {
+        float b = l.brightness >= 0 ? l.brightness : paletteBrightness(l.base);
+        ImGui::SetNextItemWidth(fs * 16);
+        if (ImGui::SliderFloat("##bright", &b, 0.05f, 0.6f, "%.3f")) {
+            l.brightness = b;
+            changed = true;
+        }
+        resetButton("theme's##b", l.brightness >= 0, [&] { l.brightness = -1; });
+    }
+    kit::rowLabel("contrast", "How far fields, bars and buttons sit from the panel grey (1: the theme's)");
+    ImGui::SetNextItemWidth(fs * 16);
+    if (ImGui::SliderFloat("##contrast", &l.contrast, 0.4f, 2.0f, "%.2f")) changed = true;
+    resetButton("theme's##c", std::fabs(l.contrast - 1) > 1e-3f, [&] { l.contrast = 1; });
+    kit::rowLabel("accent");
+    colorEdit("##accent", l.accent, theme().accent);
+    resetButton("theme's##a", l.accent >= 0, [&] { l.accent = -1; });
+    ImGui::SameLine(0, 16);
+    ImGui::TextDisabled("text");
+    ImGui::SameLine();
+    colorEdit("##text", l.text, theme().text);
+    resetButton("theme's##t", l.text >= 0, [&] { l.text = -1; });
+    ImGui::SameLine(0, 16);
+    ImGui::TextDisabled("viewer surround");
+    ImGui::SameLine();
+    colorEdit("##viewerbg", l.viewerBg, theme().viewerBg);
+    resetButton("theme's##v", l.viewerBg >= 0, [&] { l.viewerBg = -1; });
+    kit::skipLabel();
+    check("Compact", l.compact, "Tighter rows and padding: more knobs fit without scrolling");
+    ImGui::SameLine(0, 16);
+    check("Square corners", l.square, "Square fields, buttons and tiles; knob groups as flat 1 px boxes");
+    ImGui::SameLine(0, 16);
+    check("Labels against fields", l.labelsRight, "Knob labels right-aligned next to their fields");
+    kit::skipLabel();
+    check("OK / Cancel on the right", l.buttonsRight, "Dialog buttons in the bottom-right corner (node windows, Render, ...)");
+    ImGui::SameLine(0, 16);
+    check("Viewer toolbar in two rows", l.viewerRows,
+          "Row 1: channels, display and what's viewed on the left; resolution, proxy and pause on the right.\n"
+          "Row 2: gain, gamma and saturation sliders, then the view buttons.");
+    kit::skipLabel();
+    check("Node windows fit their knobs", l.fitPanels,
+          "Floating property windows (double-click a node) open wide and tall enough for every knob, so Grade,\n"
+          "Merge, Transform and the like need no scrolling");
+
+    ImGui::SeparatorText("Node graph");
+    kit::rowLabel("canvas");
+    colorEdit("##canvas", l.canvas, theme().canvas);
+    resetButton("theme's##cv", l.canvas >= 0, [&] { l.canvas = -1; });
+    ImGui::SameLine(0, 16);
+    check("Grid dots", l.gridDots, "Dots on the node graph's background");
+    choice("tiles", "##tiles", l.tiles, {{"strip", "Colour strip on top"}, {"solid", "Solid colour"}},
+           "Strip: a quiet tile with the node's colour along its top. Solid: the whole tile in the node's colour.");
+    choice("shape", "##shape", l.shape, {{"rounded", "Rounded"}, {"square", "Square"}, {"pill", "Pill"}, {"bevel", "Bevelled corners"}},
+           "The node tiles' shape (time nodes keep their hexagon)");
+    choice("node names", "##nodetext", l.nodeText, {{"auto", "Dark on light tiles"}, {"light", "Always light"}, {"dark", "Always dark"}},
+           "The names' colour on solid tiles");
+    kit::rowLabel("pipes");
+    check("Tinted by the node they come from", l.tintPipes, "Off: every pipe in one colour (below)");
+    if (!l.tintPipes) {
+        ImGui::SameLine(0, 16);
+        colorEdit("##pipe", l.pipe, IM_COL32(210, 210, 210, 255));
+        ImGui::SameLine();
+        ImGui::TextDisabled("masks");
+        ImGui::SameLine();
+        colorEdit("##maskpipe", l.maskPipe, IM_COL32(150, 150, 150, 255));
+    }
+    kit::rowLabel("new nodes");
+    if (kit::checkbox("Selected node goes into A", &app.newNodeOnA,
+                      "Making a Merge (or another node with an A input) while a node is selected: the selected node is piped\n"
+                      "into A. Off: into B (input 1). Shift+X swaps A and B afterwards. (The same setting as Node Graph's\n"
+                      "\"New Merge-type nodes join on A\"; picking the Linux theme turns it on.)"))
+        app.saveSettings();
+
+    ImGui::SeparatorText("Node colours");
+    ImGui::TextDisabled("By category, or for one node type (a type's colour wins over its category's).");
+    if (ImGui::BeginTable("##nodecolours", 4, ImGuiTableFlags_RowBg | ImGuiTableFlags_SizingFixedFit | ImGuiTableFlags_ScrollY,
+                          ImVec2(0, fs * 15))) {
+        ImGui::TableSetupColumn("", ImGuiTableColumnFlags_WidthFixed, fs * 8);
+        ImGui::TableSetupColumn("", ImGuiTableColumnFlags_WidthFixed, fs * 2.2f);
+        ImGui::TableSetupColumn("", ImGuiTableColumnFlags_WidthFixed, fs * 5);
+        ImGui::TableSetupColumn("", ImGuiTableColumnFlags_WidthStretch);
+        std::vector<std::pair<std::string, bool>> rows;  // name, is a category
+        for (auto& c : nodeCategories()) rows.push_back({c, true});
+        for (auto& [k, v] : l.nodeColors)
+            if (std::find(nodeCategories().begin(), nodeCategories().end(), k) == nodeCategories().end()) rows.push_back({k, false});
+        std::string erase;
+        for (auto& [name, isCat] : rows) {
+            ImGui::PushID(name.c_str());
+            ImGui::TableNextRow();
+            ImGui::TableNextColumn();
+            ImGui::AlignTextToFramePadding();
+            ImGui::TextUnformatted(name.c_str());
+            ImGui::TableNextColumn();
+            auto it = l.nodeColors.find(name);
+            int v = it != l.nodeColors.end() ? it->second : -1;
+            const ImU32 shown = isCat ? categoryColor(name) : lookNodeColor(name, categoryOf(name));
+            const bool was = changed;
+            colorEdit("##c", v, shown);
+            if (changed && !was) l.nodeColors[name] = v;
+            ImGui::TableNextColumn();
+            if (it != l.nodeColors.end() && ImGui::SmallButton(isCat ? "default" : "remove")) erase = name;
+            ImGui::TableNextColumn();
+            std::string ex;
+            int count = 0;
+            for (auto& d : nodeDefs())
+                if (isCat ? d.category == name : false) {
+                    if (count < 6) ex += (ex.empty() ? "" : ", ") + d.type;
+                    ++count;
+                }
+            if (count > 6) ex += ", ...";
+            if (!isCat) ex = "node type (" + categoryOf(name) + ")";
+            ImGui::TextDisabled("%s", ex.c_str());
+            ImGui::PopID();
+        }
+        if (!erase.empty()) {
+            l.nodeColors.erase(erase);
+            changed = true;
+        }
+        ImGui::EndTable();
+    }
+    {
+        static char typeName[64] = "";
+        ImGui::SetNextItemWidth(fs * 10);
+        const bool enter = ImGui::InputTextWithHint("##addtype", "node type, e.g. Shuffle", typeName, sizeof typeName,
+                                                    ImGuiInputTextFlags_EnterReturnsTrue);
+        ImGui::SameLine();
+        if (ImGui::Button("Give it its own colour") || enter) {
+            std::string t = typeName;
+            bool known = false;
+            for (auto& d : nodeDefs())
+                if (d.type == t) known = true;
+            if (known) {
+                if (!l.nodeColors.count(t)) {
+                    const ImVec4 c = ImGui::ColorConvertU32ToFloat4(lookNodeColor(t, categoryOf(t)));
+                    l.nodeColors[t] = ((int)std::lround(c.x * 255) << 16) | ((int)std::lround(c.y * 255) << 8) | (int)std::lround(c.z * 255);
+                    changed = true;
+                }
+                typeName[0] = 0;
+                err.clear();
+            } else
+                err = "no node type called \"" + t + "\"";
+        }
+    }
+
+    if (changed) {
+        ui.pendingLook = true;
+        app.themeName = l.base;
+        app.themeChosen = true;
+        saveLater = true;
+    }
+    if (saveLater && !ImGui::IsAnyItemActive()) {  // (not on every frame of a drag)
+        app.saveSettings();
+        saveLater = false;
+    }
+}
+
+static void drawDisplayPreferences(App& app, UiState& ui) {
+    struct Sizes {
+        std::string root;
+        uintmax_t frames = 0, blender = 0, mljobs = 0, tmp = 0;
+    };
+    static std::future<Sizes> sizing;
+    static Sizes sizes;
+    static bool haveSizes = false;
+    auto measure = [] {
+        haveSizes = false;
+        sizing = std::async(std::launch::async, [] {
+            Sizes s;
+            s.root = cacheRoot();
+            fs::path r(s.root);
+            s.frames = folderBytes(r / "frames");
+            s.blender = folderBytes(r / "blender");
+            s.mljobs = folderBytes(r / "ml-jobs");
+            s.tmp = folderBytes(r / "tmp");
+            return s;
+        });
+    };
+    if (ui.showDisplayPrefs) {
+        ImGui::OpenPopup("Display and playback preferences");
+        ui.showDisplayPrefs = false;
+        measure();
+    }
+    ImGui::SetNextWindowSize(ImVec2(ImGui::GetFontSize() * 52, 0), ImGuiCond_Appearing);
+    if (!ImGui::BeginPopupModal("Display and playback preferences", nullptr)) return;
+    if (sizing.valid() && sizing.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
+        sizes = sizing.get();
+        haveSizes = true;
+    }
+    static int tab = 0;      // General | Colours
+    static int select = -1;  // a tab asked for (tests, Import / Export coming back): selected on the next frames
+    if (ui.prefsTab >= 0) {
+        select = ui.prefsTab;
+        ui.prefsTab = -1;
+    }
+    if (ImGui::BeginTabBar("##prefs_tabs")) {
+        if (ImGui::BeginTabItem("General", nullptr, select == 0 ? ImGuiTabItemFlags_SetSelected : 0)) {
+            tab = 0;
+            ImGui::EndTabItem();
+        }
+        if (ImGui::BeginTabItem("Colours", nullptr, select == 1 ? ImGuiTabItemFlags_SetSelected : 0)) {
+            tab = 1;
+            ImGui::EndTabItem();
+        }
+        ImGui::EndTabBar();
+    }
+    if (select >= 0 && tab == select) select = -1;
+    if (tab == 0) {
+    ImGui::SeparatorText("Appearance");
+    kit::rowLabel("theme");
+    ImGui::SetNextItemWidth(260);
+    if (ImGui::BeginCombo("##theme", themeLabel(app.themeName).c_str())) {
+        for (auto& t : themeNames())
+            if (ImGui::Selectable(themeLabel(t).c_str(), t == app.themeName)) {
+                app.themeName = t;
+                app.themeChosen = true;
+                look() = builtinLook(t);  // the theme as it comes (Colours changes it from there)
+                if (t == "linux") app.newNodeOnA = true;  // (its feel: the selected node into A)
+                ui.pendingTheme = t;      // applied between frames
+                app.saveSettings();
+            }
+        ImGui::EndCombo();
+    }
+    if (ImGui::IsItemHovered())
+        ImGui::SetTooltip("Graphite: neutral greys, amber accent (the default)\nForge: warm charcoal, orange accent\n"
+                          "Midnight: cool blue-black, teal accent\nNeutral: true mid grey, for judging colour\n"
+                          "Linux: flat grey, compact square panels, solid node colours, black pipes\n"
+                          "The Colours tab changes any part of it.");
+    kit::rowLabel("UI scale", "Size of text, buttons and spacing. Automatic follows the display (HiDPI on Windows and Linux;\n"
+                              "on macOS a Retina display is already sharp at 100%). Takes effect the next time Welder starts.");
+    ImGui::SetNextItemWidth(260);
+    {
+        static const float kScales[] = {0, 0.75f, 0.85f, 1.0f, 1.25f, 1.5f, 1.75f, 2.0f, 2.5f};
+        auto label = [](float v) { return v <= 0 ? std::string("Automatic") : std::to_string((int)std::lround(v * 100)) + "%"; };
+        if (ImGui::BeginCombo("##uiscale", label(app.uiScaleSetting).c_str())) {
+            for (float v : kScales)
+                if (ImGui::Selectable(label(v).c_str(), std::fabs(v - app.uiScaleSetting) < 1e-3f)) {
+                    app.uiScaleSetting = v;
+                    app.saveSettings();
+                    app.message("UI scale: " + label(v) + " (takes effect when Welder restarts)");
+                }
+            ImGui::EndCombo();
+        }
+    }
+    ImGui::SeparatorText("Keyboard and mouse");
+    {
+        kit::rowLabel("keys", "Every key can be changed in Help > Keyboard Shortcuts, which also has presets\n"
+                              "(Welder, Blender style, Maya style, your own) and imports / exports them as .json");
+        ImGui::SetNextItemWidth(260);
+        if (ImGui::BeginCombo("##keypreset", (keymap::presetName() + (keymap::presetModified() ? " (changed)" : "")).c_str())) {
+            for (auto& p : keymap::presets())
+                if (ImGui::Selectable(p.name.c_str(), p.name == keymap::presetName())) {
+                    std::string err;
+                    if (keymap::applyPreset(app, p.name, &err)) app.message("keys: " + p.name);
+                    else app.message("error: " + err);
+                }
+            ImGui::EndCombo();
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("Keyboard Shortcuts...")) {
+            ImGui::CloseCurrentPopup();
+            ui.showShortcuts = true;
+        }
+    }
+    ImGui::SeparatorText("Roto");
+    {
+        bool always = app.rotoShowPoints == 1;
+        if (kit::checkbox("Always show points", &always,
+                          "Show the points on every roto shape, not only on the selected one, the current one and the\n"
+                          "one under the mouse (Roto, RotoPaint and Power Roto; also on the viewer's roto toolbar)")) {
+            app.rotoShowPoints = always ? 1 : 0;
+            app.saveSettings();
+        }
+    }
+    ImGui::SeparatorText("Edit mode");
+    {
+        kit::rowLabel("handles", "How many frames of the shots before and after this one play next to the cuts in edit mode\n"
+                                 "(0 = all of them). Project > edit mode can change it for a comp, or for one shot.");
+        ImGui::SetNextItemWidth(90);
+        ImGui::DragInt("##edithandles", &app.editHandlesDefault, 0.2f, 0, 100000, app.editHandlesDefault == 0 ? "all" : "%d frames");
+        if (ImGui::IsItemDeactivatedAfterEdit()) {
+            app.editHandlesDefault = std::max(0, app.editHandlesDefault);
+            app.saveSettings();
+        }
+    }
+    ImGui::SeparatorText("Node Graph");
+    {
+        int flow = app.graphHorizontal ? 1 : 0;
+        ImGui::SetNextItemWidth(160);
+        if (ImGui::Combo("Flow", &flow, "Top to bottom\0Left to right\0")) {
+            app.graphHorizontal = flow == 1;
+            app.saveSettings();
+        }
+        if (ImGui::IsItemHovered())
+            ImGui::SetTooltip("Which way the graph runs. Left to right: inputs come in on a node's left edge and the output\n"
+                              "leaves on the right; A inputs and masks use the top and bottom edges. Press L in the graph\n"
+                              "to tidy the selected nodes (or all) into the chosen flow.");
+    }
+    if (kit::checkbox("Curved pipes", &app.curvedPipes, "Pipes drawn as smooth curves (over right-angle pipes, when both are on)"))
+        app.saveSettings();
+    if (kit::checkbox("Channels on pipes", &app.pipeChannels,
+                      "Each pipe names the channels flowing down it (rgba, rgb + depth, rgba + N + P ...), close up"))
+        app.saveSettings();
+    if (kit::checkbox("Render times on nodes", &app.nodeTimes,
+                      "Each node shows its own time in the viewer's last render (slow ones in orange and red).\n"
+                      "Turns on timing in the renderer, which costs a little."))
+        app.saveSettings();
+    if (kit::checkbox("Right-angle pipes", &app.rightAnglePipes,
+                      "Pipes run straight down and across with square corners, instead of in straight lines from node to node"))
+        app.saveSettings();
+    if (kit::checkbox("A and mask inputs on the side", &app.sidePorts,
+                      "B stays on top of Merge-type nodes, so the B pipe runs straight down. A inputs (A2, A3...) and masks\n"
+                      "come in on the left or right side, whichever faces the node they come from.\n"
+                      "Unconnected, A waits on the left and a mask on the right. Off: A along the top, masks on the right."))
+        app.saveSettings();
+    if (kit::checkbox("New Merge-type nodes join on A", &app.newNodeOnA,
+                      "Creating a Merge (or any node with an A input) with a node selected pipes the selected node into A.\n"
+                      "Off: into B, the first input."))
+        app.saveSettings();
+    ImGui::SetNextItemWidth(160);
+    ImGui::SliderFloat("Snap distance", &app.graphSnapPx, 0, 40, app.graphSnapPx <= 0 ? "off" : "%.0f px");
+    if (ImGui::IsItemDeactivatedAfterEdit()) app.saveSettings();
+    if (ImGui::IsItemHovered())
+        ImGui::SetTooltip("A dragged node or Dot snaps into line with the ports it's piped to when it comes this near\n"
+                          "(straight pipes, and square 90-degree corners at Dots). Hold Ctrl while dragging to place it freely.");
+    if (kit::checkbox("Middle-drag zooms", &app.middleDragZooms,
+                      "A middle-button drag zooms the node graph and the viewers (drag right or up to zoom in),\n"
+                      "for tablet pens without a scroll wheel. Off: it pans, as before. Alt+middle-drag always zooms,\n"
+                      "and so does holding the middle button and the left (a pen's button with its tip down) in the node graph.\n"
+                      "Alt+left-drag still pans."))
+        app.saveSettings();
+    {
+        static const char* navs[] = {"Maya style", "Blender style"};
+        int cur = app.nav3d == "blender" ? 1 : 0;
+        ImGui::SetNextItemWidth(160);
+        if (ImGui::Combo("3D viewer mouse", &cur, navs, 2)) {
+            app.nav3d = cur == 1 ? "blender" : "maya";
+            app.saveSettings();
+        }
+        if (ImGui::IsItemHovered())
+            ImGui::SetTooltip("Maya style: Alt+left orbits, Alt+middle pans, Alt+right zooms; a plain middle drag pans.\n"
+                              "Blender style: a middle drag orbits, Shift+middle pans, Ctrl+middle zooms (Alt+buttons still work).");
+        static const char* ups[] = {"Y up", "Z up"};
+        int up = app.up3d == "z" ? 1 : 0;
+        ImGui::SetNextItemWidth(160);
+        if (ImGui::Combo("3D viewer up axis", &up, ups, 2)) {
+            app.up3d = up == 1 ? "z" : "y";
+            app.saveSettings();
+        }
+        if (ImGui::IsItemHovered())
+            ImGui::SetTooltip("Z up: the 3D viewer orbits about Z, the grid lies on XY and top looks down Z (Blender, 3ds Max).\n"
+                              "Only the viewer's own views turn: the scene, cameras and exports are unchanged.");
+    }
+    if (kit::checkbox("Alt+drag cuts pipes", &app.altDragCuts,
+                      "Alt+drag a stroke across pipes in the node graph to disconnect every pipe it crosses (one undo step).\n"
+                      "Off: Alt+drag pans the graph. The middle mouse button always pans."))
+        app.saveSettings();
+    if (kit::checkbox("Node properties float", &app.floatNewPanels,
+                      "Nodes you open get floating properties windows of their own, just above the mouse,\n"
+                      "instead of panels in the Properties bin. With this on you can close the Properties panel\n"
+                      "for good (save the workspace). The same as the bin's \"float new panels\" lock."))
+        app.saveSettings();
+    {
+        static std::vector<std::string> blocked;
+        static bool fetched = false;
+        if (!fetched) { blocked = ofxBlockedPlugins(); fetched = true; }
+        if (!blocked.empty()) {
+            ImGui::SeparatorText("OFX");
+            ImGui::TextWrapped("These plugins crashed Welder while it was loading them, so they are skipped:");
+            for (auto& b : blocked) ImGui::BulletText("%s", b.c_str());
+            if (ImGui::Button("Retry blocked plugins")) {
+                ofxUnblockPlugins();
+                blocked.clear();
+                app.message("blocked OFX plugins will be tried again the next time Welder starts");
+            }
+        }
+    }
+    ImGui::SeparatorText("Autosave");
+    kit::rowLabel("every", "A copy of the comp goes to the settings folder this often while it has unsaved changes.\n"
+                           "After a crash, opening the script (or starting Welder, for an untitled comp) offers it back.\n0: off");
+    ImGui::SetNextItemWidth(120);
+    int secs = (int)app.autosaveSecs;
+    if (ImGui::InputInt("##autosave", &secs, 10, 60)) {
+        app.autosaveSecs = std::clamp(secs, 0, 3600);
+        app.saveSettings();
+    }
+    ImGui::SameLine();
+    ImGui::TextDisabled(app.autosaveSecs > 0 ? "seconds" : "seconds (off)");
+    ImGui::SeparatorText("New scripts");
+    if (kit::checkbox("Offer to match the project to the first Read", &app.askMatchProject,
+                      "When a new script's first Read gets its media, ask whether to set the project's frame range and resolution to it"))
+        app.saveSettings();
+    ImGui::SeparatorText("Network drives");
+    if (kit::checkbox("Use the network path (\\\\server\\share) for mapped drives", &app.uncPaths,
+                      "Files picked, dropped or typed on a mapped drive letter (S:\\...) are stored with the drive's real "
+                      "network path (\\\\server\\share\\...), so the script works on the farm and other machines.\n"
+                      "File > Convert network drive paths to UNC does it for a whole script.")) {
+        netpath::enabled() = app.uncPaths;
+        app.saveSettings();
+    }
+    ImGui::SeparatorText("Python");
+    {
+        kit::rowLabel("interpreter", "The Python that runs scripts (the Script Editor, the Scripts menu, init.py): a path to\n"
+                                     "python / python.exe, for instance a venv's. Empty: WELDER_PYTHON, else the Python that\n"
+                                     "comes with Welder, else python3 from PATH. Any Python 3.8 or newer works.");
+        static char buf[1024];
+        if (ImGui::GetActiveID() != ImGui::GetID("##python")) std::snprintf(buf, sizeof buf, "%s", app.pythonInterpreter.c_str());
+        ImGui::SetNextItemWidth(ImGui::GetFontSize() * 26);
+        if (ImGui::InputTextWithHint("##python", "automatic", buf, sizeof buf, ImGuiInputTextFlags_EnterReturnsTrue) ||
+            ImGui::IsItemDeactivatedAfterEdit()) {
+            app.pythonInterpreter = buf;
+            app.saveSettings();
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("Browse...##python"))
+            openFileDialog(ui, "Python interpreter", false, {}, [&app](const std::string& p) {
+                app.pythonInterpreter = p;
+                std::snprintf(buf, sizeof buf, "%s", p.c_str());
+                app.saveSettings();
+            });
+        const std::string found = ScriptRunner::interpreter(app);
+        ImGui::TextDisabled("%s", found.empty() ? "no Python found" : ("uses: " + found).c_str());
+        if (kit::checkbox("Run init.py at startup", &app.runInitScript,
+                          ("Run " + (fs::path(brand::configDir()) / "init.py").string() + " when Welder starts, if it exists").c_str()))
+            app.saveSettings();
+    }
+    ImGui::SeparatorText("MCP server");
+    {
+        McpService& mcpS = McpService::instance();
+        const bool byEnv = std::getenv("WELDER_MCP_PORT") && *std::getenv("WELDER_MCP_PORT");
+        bool on = app.mcpEnabled || byEnv;
+        ImGui::BeginDisabled(byEnv);
+        if (kit::checkbox("Let AI clients drive Welder", &on,
+                          "Runs an MCP (Model Context Protocol) server, so Claude or another AI client can build and change\n"
+                          "the open comp: make and connect nodes, set knobs, render, and look at the result. Every change it\n"
+                          "makes is one undo step. It answers on this computer only (127.0.0.1), to clients that have the token.")) {
+            app.mcpEnabled = on;
+            app.saveSettings();
+            mcpS.apply(app);
+        }
+        ImGui::EndDisabled();
+        if (byEnv) ImGui::TextDisabled("(on: WELDER_MCP_PORT is set)");
+        ImGui::BeginDisabled(!on);
+        kit::rowLabel("port", "The server's port on 127.0.0.1 (9471 unless something else uses it)");
+        ImGui::SetNextItemWidth(ImGui::GetFontSize() * 7);
+        int port = app.mcpPort;
+        if (ImGui::InputInt("##mcpport", &port, 0, 0, ImGuiInputTextFlags_EnterReturnsTrue) && port > 0 && port < 65536 && port != app.mcpPort) {
+            app.mcpPort = port;
+            app.saveSettings();
+            mcpS.apply(app);
+        }
+        if (kit::checkbox("Allow other computers", &app.mcpAllowRemote,
+                          "Listen on every network interface, so a client on another machine can connect (with the token).\n"
+                          "The connection is plain HTTP: use it on a network you trust only.")) {
+            app.saveSettings();
+            mcpS.apply(app);
+        }
+        if (mcpS.running())
+            ImGui::TextDisabled("listening on http://127.0.0.1:%d/mcp  (%llu requests)", mcpS.port(), (unsigned long long)mcpS.requests());
+        else if (!mcpS.error().empty())
+            ImGui::TextColored(ImVec4(1, 0.45f, 0.4f, 1), "can't start: %s", mcpS.error().c_str());
+        else
+            ImGui::TextDisabled("off");
+#ifdef _WIN32
+        const std::string cli = (platform::executableDir() / "welder.exe").string();
+#else
+        const std::string cli = (platform::executableDir() / "welder").string();
+#endif
+        auto quoted = [](const std::string& s) { return "\"" + s + "\""; };
+        if (ImGui::Button("Copy Claude Code command")) {
+            ImGui::SetClipboardText(("claude mcp add welder -- " + quoted(cli) + " mcp").c_str());
+            app.message("copied: paste it into a terminal");
+        }
+        if (ImGui::IsItemHovered())
+            ImGui::SetTooltip("claude mcp add welder -- \"%s\" mcp\n(welder mcp passes the client's calls on to this editor)", cli.c_str());
+        ImGui::SameLine();
+        if (ImGui::Button("Copy Claude Desktop config")) {
+            json cfg = {{"mcpServers", {{"welder", {{"command", cli}, {"args", {"mcp"}}}}}}};
+            ImGui::SetClipboardText(cfg.dump(2).c_str());
+            app.message("copied: add it to claude_desktop_config.json (Claude > Settings > Developer > Edit Config)");
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("Copy HTTP address and token")) {
+            const std::string url = "http://127.0.0.1:" + std::to_string(mcpS.running() ? mcpS.port() : app.mcpPort) + "/mcp";
+            ImGui::SetClipboardText(("claude mcp add --transport http welder " + url + " --header \"Authorization: Bearer " +
+                                     mcp::loadToken() + "\"").c_str());
+            app.message("copied: the server's address and token (keep the token to yourself)");
+        }
+        if (ImGui::IsItemHovered())
+            ImGui::SetTooltip("For clients that connect over HTTP themselves: the address and the\n"
+                              "\"Authorization: Bearer <token>\" header they must send");
+        ImGui::SameLine();
+        if (ImGui::Button("New token")) {
+            mcp::renewToken();
+            mcpS.restart(app);
+            app.message("MCP server: a new token (HTTP clients set up with the old one must be given it)");
+        }
+        ImGui::EndDisabled();
+    }
+    ImGui::SeparatorText("Your setup");
+    {
+        ImGui::TextWrapped("All of these preferences, your keys and their presets, and your saved workspaces in one .json file: "
+                           "a backup, or the same setup on another machine. This machine's own things (recent files, "
+                           "the cache folder and cache sizes, the Python path, the MCP server) aren't included.");
+        UiState* u = &ui;
+        if (ImGui::Button("Export settings...")) {
+            ImGui::CloseCurrentPopup();
+            openFileDialog(ui, "Export settings", true, {".json"}, [&app, u](std::string p) {
+                if (fs::path(p).extension() != ".json") p += ".json";
+                std::string err;
+                if (keymap::exportSettings(app, p, &err)) app.message("settings exported to " + p);
+                else app.message("error: can't write " + p + ": " + err);
+                u->showDisplayPrefs = true;
+            });
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("Import settings...")) {
+            ImGui::CloseCurrentPopup();
+            openFileDialog(ui, "Import settings", false, {".json"}, [&app, u](const std::string& p) {
+                std::string err;
+                if (keymap::importSettings(app, p, &err)) {
+                    u->pendingTheme = app.themeName;
+                    app.message("settings imported from " + p + " (UI scale applies when Welder restarts)");
+                } else {
+                    app.message("error: " + err);
+                }
+                u->showDisplayPrefs = true;
+            });
+        }
+        if (ImGui::IsItemHovered())
+            ImGui::SetTooltip("A file from Export settings (or a keys file from Help > Keyboard Shortcuts > Export)");
+    }
+    ImGui::SeparatorText("Updates");
+    ImGui::BeginDisabled(update::disabledByEnv());
+    if (kit::checkbox("Check for a newer Welder when it starts", &app.checkUpdates,
+                      "At most every 12 hours Welder asks GitHub for its list of releases (one small request to api.github.com;\n"
+                      "nothing about you or your work is sent) and shows \"Update available\" in the menu bar when there's a newer one.\n"
+                      "Help > Check for Updates asks any time. WELDER_NO_UPDATE_CHECK=1 turns it off for a machine."))
+        app.saveSettings();
+    ImGui::EndDisabled();
+    if (update::disabledByEnv()) ImGui::TextDisabled("(off: WELDER_NO_UPDATE_CHECK is set)");
+    ImGui::Spacing();
+    drawDevMode(app, ui);
+    ImGui::Spacing();
+    ImGui::SeparatorText("Caches");
+    ImGui::TextWrapped("One folder holds everything Welder caches: the disk cache of finished frames, BlenderRender's frames, "
+                       "the AI nodes' job files and temporary files. Put it on a fast drive with room to spare.");
+    ImGui::Spacing();
+    kit::rowLabel("cache folder");
+    const std::string root = cacheRoot();
+    const bool envSet = std::getenv("STRATA_CACHE_DIR") && *std::getenv("STRATA_CACHE_DIR");
+    {
+        char buf[1024];
+        std::snprintf(buf, sizeof buf, "%s", root.c_str());
+        const float bw = ImGui::CalcTextSize("Browse...").x + ImGui::GetStyle().FramePadding.x * 2;
+        ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x - bw * 3 - ImGui::GetStyle().ItemSpacing.x * 3);
+        ImGui::BeginDisabled(envSet);
+        if (ImGui::InputText("##cachedir", buf, sizeof buf, ImGuiInputTextFlags_EnterReturnsTrue) && std::string(buf) != root) {
+            std::error_code ec;
+            fs::create_directories(buf, ec);
+            if (ec) app.message(std::string("error: can't use ") + buf + ": " + ec.message());
+            else {
+                app.setCacheDir(buf);
+                measure();
+            }
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("Browse...")) {
+            ImGui::CloseCurrentPopup();  // the browser takes over; Preferences comes back after
+            UiState* u = &ui;
+            openFolderDialog(ui, "Cache folder", [&app, u](const std::string& p) {
+                app.setCacheDir(p);
+                u->showDisplayPrefs = true;
+            }, root);
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("Default", ImVec2(bw, 0))) {
+            app.setCacheDir("");
+            measure();
+        }
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", defaultCacheRoot().c_str());
+        ImGui::EndDisabled();
+        ImGui::SameLine();
+        if (ImGui::Button("Open", ImVec2(bw, 0))) ml::openFolder(root);
+        if (envSet) ImGui::TextColored(ImVec4(1, .8f, .4f, 1), "STRATA_CACHE_DIR is set, so it decides (unset it to choose here).");
+    }
+    ImGui::Spacing();
+    if (ImGui::BeginTable("##caches", 4, ImGuiTableFlags_RowBg | ImGuiTableFlags_SizingStretchProp)) {
+        ImGui::TableSetupColumn("what", ImGuiTableColumnFlags_WidthStretch, 1.4f);
+        ImGui::TableSetupColumn("folder", ImGuiTableColumnFlags_WidthStretch, 1.0f);
+        ImGui::TableSetupColumn("size", ImGuiTableColumnFlags_WidthStretch, 1.6f);
+        ImGui::TableSetupColumn("", ImGuiTableColumnFlags_WidthFixed, ImGui::GetFontSize() * 4.5f);
+        ImGui::TableHeadersRow();
+        auto row = [&](const char* what, const char* sub, uintmax_t bytes, const char* tip, std::function<void()> clear,
+                       std::function<void()> extra) {
+            ImGui::PushID(sub);
+            ImGui::TableNextRow();
+            ImGui::TableNextColumn();
+            ImGui::AlignTextToFramePadding();
+            ImGui::TextUnformatted(what);
+            if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", tip);
+            ImGui::TableNextColumn();
+            ImGui::TextDisabled("%s", sub);
+            ImGui::TableNextColumn();
+            ImGui::TextUnformatted(haveSizes && sizes.root == root ? gbText(bytes).c_str() : "...");
+            if (extra) {
+                ImGui::SameLine();
+                extra();
+            }
+            ImGui::TableNextColumn();
+            if (ImGui::SmallButton("Clear")) {
+                clear();
+                measure();
+            }
+            ImGui::PopID();
+        };
+        row("Disk cache (frames)", "frames", sizes.frames, "Finished frames that took a while to render, kept between sessions",
+            [&app] {
+                if (DiskCache* dc = app.diskCache()) dc->clear();
+            },
+            [&app] {
+                char b[32];
+                std::snprintf(b, sizeof b, app.diskCacheGB <= 0 ? "off" : "limit %.0f GB", app.diskCacheGB);
+                ImGui::SetNextItemWidth(ImGui::GetFontSize() * 7.5f);
+                if (kit::beginComboFlat("##limit", b)) {
+                    for (double gb : {0.0, 5.0, 10.0, 20.0, 50.0, 100.0, 200.0}) {
+                        std::string l = gb == 0 ? std::string("off") : std::to_string((int)gb) + " GB";
+                        if (ImGui::Selectable(l.c_str(), app.diskCacheGB == gb)) {
+                            app.diskCacheGB = gb;
+                            app.setDiskCacheGB(gb);
+                            app.saveSettings();
+                        }
+                    }
+                    ImGui::EndCombo();
+                }
+            });
+        row("BlenderRender", "blender", sizes.blender, "Frames Blender rendered, and the scenes sent to it", [&app] {
+            blender::clearCache();
+            app.clearCaches();
+        }, nullptr);
+        row("AI job files", "ml-jobs", sizes.mljobs,
+            "The AI nodes' inputs and results: clearing means running those nodes again",
+            [] { emptyFolder(fs::path(cacheRoot()) / "ml-jobs"); }, nullptr);
+        row("Temporary files", "tmp", sizes.tmp, "Pasted .nk nodes, importer logs", [] { emptyFolder(fs::path(cacheRoot()) / "tmp"); },
+            nullptr);
+        ImGui::EndTable();
+    }
+    ImGui::Spacing();
+    ImGui::TextDisabled("Changing the folder leaves the old caches where they were (delete them there if you like).");
+    ImGui::Spacing();
+    {  // GPU processing (Vulkan): Transform & co. run on the graphics card when there is one
+        bool on = gpu::enabled();
+        ImGui::BeginDisabled(!gpu::built());  // a build without the GPU code (#46)
+        const bool changed = ImGui::Checkbox("Use the GPU", &on);
+        ImGui::EndDisabled();
+        if (changed) {
+            gpu::setEnabled(on);
+            app.clearCaches();  // re-render with the change
+            app.saveSettings();
+        }
+        if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+            ImGui::SetTooltip("Heavy nodes (Transform, CornerPin, Blur, Defocus, optical flow and others) run on the graphics\n"
+                              "card through Vulkan. Grade, Merge and the other per-pixel colour nodes go to the card when it\n"
+                              "times faster there than on the CPU (see Viewer > Performance). Results match the CPU's.\n"
+                              "Off: everything on the CPU.");
+        ImGui::SameLine();
+        const bool ok = gpu::available();
+        ImGui::TextColored(ok ? ImVec4(0.55f, 0.85f, 0.5f, 1) : ImVec4(0.75f, 0.75f, 0.75f, 1), "%s", gpu::status().c_str());
+    }
+    ImGui::Spacing();
+    {  // the RAM playback cache (the classic playback cache): frames played or read ahead
+        ImGui::AlignTextToFramePadding();
+        ImGui::TextUnformatted("Playback cache (RAM)");
+        if (ImGui::IsItemHovered())
+            ImGui::SetTooltip("Viewer frames kept in memory for real-time playback, filled ahead of the playhead while playing.");
+        ImGui::SameLine();
+        char b[48];
+        if (app.playbackCacheGB <= 0) std::snprintf(b, sizeof b, "automatic (%.0f GB)", app.cacheBudgetMB / 1024.0);
+        else std::snprintf(b, sizeof b, "%.0f GB", app.playbackCacheGB);
+        ImGui::SetNextItemWidth(ImGui::GetFontSize() * 10);
+        if (kit::beginComboFlat("##ramcache", b)) {
+            for (double gb : {0.0, 4.0, 8.0, 16.0, 32.0, 48.0, 64.0, 96.0}) {
+                std::string l = gb == 0 ? std::string("automatic (a quarter of the RAM)") : std::to_string((int)gb) + " GB";
+                if (ImGui::Selectable(l.c_str(), app.playbackCacheGB == gb)) {
+                    app.setPlaybackCacheGB(gb);
+                    app.saveSettings();
+                }
+            }
+            ImGui::EndCombo();
+        }
+    }
+    ImGui::Spacing();
+    if (ImGui::Button("Refresh sizes")) measure();
+    ImGui::SameLine(ImGui::GetContentRegionMax().x - ImGui::GetFontSize() * 5);
+    } else {  // (General) Colours
+        drawLookPrefs(app, ui);
+        ImGui::Spacing();
+        ImGui::SetCursorPosX(ImGui::GetContentRegionMax().x - ImGui::GetFontSize() * 5);
+    }
+    if (ImGui::Button("Close", ImVec2(ImGui::GetFontSize() * 5, 0)) || ImGui::IsKeyPressed(ImGuiKey_Escape)) ImGui::CloseCurrentPopup();
+    ImGui::EndPopup();
+}
+
 // ------------------------------------------------------------------ render dialog
 
 namespace {
@@ -1052,6 +2128,7 @@ static void drawRenderDialog(App& app, UiState& ui) {
             ImGui::TextColored(ImVec4(1, .5f, .4f, 1), "%s", perr.c_str());
         }
         kit::skipLabel();
+        kit::dialogButtons({"OK", "Cancel"}, fs * 7);
         ImGui::BeginDisabled(names.empty() || !rangeOk);
         const bool ok = ImGui::Button("OK", ImVec2(fs * 7, 0)) || (ImGui::IsKeyPressed(ImGuiKey_Enter) && !ImGui::GetIO().WantTextInput);
         ImGui::EndDisabled();
@@ -1134,7 +2211,7 @@ static void drawMatchProject(App& app, UiState& ui) {
     if (app.matchArmed && app.comp) {
         Node* first = nullptr;
         for (auto& n : app.comp->nodes)
-            if (n->type == "Read" && !n->params.str("file", "").empty()) {
+            if (n->type == "Read" && !n->params.str("file", "").empty() && !n->ui.value("edit_mode", false)) {  // (not edit mode's)
                 first = n.get();
                 break;
             }
@@ -1391,6 +2468,11 @@ static void drawMetadata(App& app, UiState& ui) {
         ImGui::TableHeadersRow();
         std::string f = filter;
         std::transform(f.begin(), f.end(), f.begin(), [](unsigned char c) { return (char)std::tolower(c); });
+        // Rows select (Ctrl / Shift for more) and copy as "key = value" lines, the way SetMetadata
+        // reads them (#99): right-click, or Ctrl+C.
+        static std::set<std::string> sel;
+        static std::string anchor;
+        std::vector<std::pair<std::string, std::string>> rows;
         for (auto& [k, v] : md.items()) {
             const std::string val = v.is_string() ? v.get<std::string>() : v.dump();
             if (!f.empty()) {
@@ -1398,14 +2480,83 @@ static void drawMetadata(App& app, UiState& ui) {
                 std::transform(hay.begin(), hay.end(), hay.begin(), [](unsigned char c) { return (char)std::tolower(c); });
                 if (hay.find(f) == std::string::npos) continue;
             }
+            rows.emplace_back(k, val);
+        }
+        auto lines = [&](bool onlySel) {
+            std::string out;
+            for (auto& [k, val] : rows)
+                if (!onlySel || sel.count(k)) out += k + " = " + val + "\n";
+            return out;
+        };
+        std::string rightOn;
+        for (size_t i = 0; i < rows.size(); ++i) {
+            const auto& [k, val] = rows[i];
             ImGui::TableNextRow();
             ImGui::TableNextColumn();
-            ImGui::TextUnformatted(k.c_str());
+            ImGui::PushID(k.c_str());
+            if (ImGui::Selectable(k.c_str(), sel.count(k) > 0, ImGuiSelectableFlags_SpanAllColumns | ImGuiSelectableFlags_AllowOverlap)) {
+                ImGuiIO& io = ImGui::GetIO();
+                if (io.KeyShift && !anchor.empty()) {
+                    size_t a = i;
+                    for (size_t j = 0; j < rows.size(); ++j)
+                        if (rows[j].first == anchor) a = j;
+                    if (!io.KeyCtrl) sel.clear();
+                    for (size_t j = std::min(a, i); j <= std::max(a, i); ++j) sel.insert(rows[j].first);
+                } else if (io.KeyCtrl) {
+                    if (!sel.erase(k)) sel.insert(k);
+                    anchor = k;
+                } else {
+                    sel = {k};
+                    anchor = k;
+                }
+            }
+            if (ImGui::IsItemHovered() && ImGui::IsMouseClicked(ImGuiMouseButton_Right)) {
+                if (!sel.count(k)) sel = {k};
+                rightOn = k;
+            }
+            ImGui::PopID();
             ImGui::TableNextColumn();
             ImGui::TextUnformatted(val.size() > 300 ? (val.substr(0, 300) + "...").c_str() : val.c_str());
             if (ImGui::IsItemHovered() && val.size() > 60) ImGui::SetTooltip("%s", val.substr(0, 2000).c_str());
         }
         ImGui::EndTable();
+        static std::string menuKey;
+        if (!rightOn.empty()) {
+            menuKey = rightOn;
+            ImGui::OpenPopup("##mdmenu");
+        }
+        const bool focused = ImGui::IsWindowFocused(ImGuiFocusedFlags_RootAndChildWindows);
+        if (focused && !sel.empty() && ImGui::GetIO().KeyCtrl && ImGui::IsKeyPressed(ImGuiKey_C, false) && !ImGui::GetIO().WantTextInput)
+            ImGui::SetClipboardText(lines(true).c_str());
+        if (ImGui::BeginPopup("##mdmenu")) {
+            std::string val;
+            for (auto& [k, v] : rows)
+                if (k == menuKey) val = v;
+            if (ImGui::MenuItem(sel.size() > 1 ? "Copy selected as key = value" : "Copy as key = value", "Ctrl+C"))
+                ImGui::SetClipboardText(lines(true).c_str());
+            if (ImGui::MenuItem("Copy key")) ImGui::SetClipboardText(menuKey.c_str());
+            if (ImGui::MenuItem("Copy value")) ImGui::SetClipboardText(val.c_str());
+            if (ImGui::MenuItem("Copy all shown")) ImGui::SetClipboardText(lines(false).c_str());
+            // straight into a SetMetadata whose panel is open
+            std::vector<std::string> targets;
+            for (auto& n : app.comp->nodes)
+                if (n->type == "SetMetadata" && app.panelShown(n->name)) targets.push_back(n->name);
+            if (!targets.empty()) ImGui::Separator();
+            for (auto& t : targets)
+                if (ImGui::MenuItem(("Add to " + t).c_str())) {
+                    const std::string add = lines(true), node = t;
+                    app.checkpoint();
+                    app.edit([node, add](Comp& c) {
+                        if (Node* m = c.find(node)) {
+                            std::string cur = m->params.str("set", "");
+                            if (!cur.empty() && cur.back() != '\n') cur += "\n";
+                            m->params.data["set"] = cur + add;
+                            m->paramsChanged();
+                        }
+                    });
+                }
+            ImGui::EndPopup();
+        }
     }
     ImGui::End();
 }
@@ -1416,6 +2567,7 @@ void drawDialogs(App& app, UiState& ui) {
     drawPerformance(app, ui);
     drawScriptEditor(app, ui);
     drawPreferences(app, ui);
+    drawDisplayPreferences(app, ui);
     drawUpdateDialog(app, ui);
     if (!ui.lastCrash.empty() && !ImGui::IsPopupOpen("Welder closed unexpectedly")) ImGui::OpenPopup("Welder closed unexpectedly");
     if (ImGui::BeginPopupModal("Welder closed unexpectedly", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
@@ -1581,37 +2733,7 @@ void drawDialogs(App& app, UiState& ui) {
 
     drawRenderDialog(app, ui);
 
-    if (ui.showShortcuts) {
-        ImGui::OpenPopup("Keyboard shortcuts");
-        ui.showShortcuts = false;
-    }
-    ImGui::SetNextWindowSize(ImVec2(760, 600), ImGuiCond_Appearing);
-    if (ImGui::BeginPopupModal("Keyboard shortcuts", nullptr)) {
-        ImGui::TextDisabled("The standard compositing hotkeys. The panel under the mouse decides what a key does. Greyed rows are keys for features Welder doesn't have yet.");
-        ImGui::BeginChild("##keys", ImVec2(0, -ImGui::GetFrameHeightWithSpacing()));
-        std::string ctx;
-        for (auto& sc : shortcuts()) {
-            if (ctx != sc.context) {
-                if (!ctx.empty()) ImGui::EndTable();
-                ctx = sc.context;
-                ImGui::SeparatorText(sc.context);
-                ImGui::BeginTable(sc.context, 2, ImGuiTableFlags_RowBg);
-                ImGui::TableSetupColumn("k", ImGuiTableColumnFlags_WidthFixed, 230);
-                ImGui::TableSetupColumn("a", ImGuiTableColumnFlags_WidthStretch);
-            }
-            ImGui::TableNextRow();
-            ImGui::TableNextColumn();
-            if (sc.available) ImGui::TextUnformatted(sc.keys);
-            else ImGui::TextDisabled("%s", sc.keys);
-            ImGui::TableNextColumn();
-            if (sc.available) ImGui::TextUnformatted(sc.action);
-            else ImGui::TextDisabled("%s  (not yet)", sc.action);
-        }
-        if (!ctx.empty()) ImGui::EndTable();
-        ImGui::EndChild();
-        if (ImGui::Button("Close") || ImGui::IsKeyPressed(ImGuiKey_Escape)) ImGui::CloseCurrentPopup();
-        ImGui::EndPopup();
-    }
+    drawShortcutsWindow(app, ui);
 
     // ---- Alt+G: go to frame
     if (ui.openGotoFrame) {

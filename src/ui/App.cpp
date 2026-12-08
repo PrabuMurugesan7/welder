@@ -4,6 +4,7 @@
 
 #include <cstring>
 #include "core/Brand.h"
+#include "Look.h"
 #include "core/CacheDir.h"
 #include "io/MovieIO.h"
 #include "core/FrameList.h"
@@ -60,9 +61,16 @@ App::App() {
     // playback read-ahead: a few frames at once, each on part of the machine
     const int hw = (int)std::max(1u, std::thread::hardware_concurrency());
     const int k = std::getenv("STRATA_NO_READAHEAD") ? 0 : std::clamp(hw / 4, 2, 6);
+    // Each read-ahead engine's tile cache holds what one frame needs: a temporal node at 4K (Denoise
+    // reads 5 frames, and their motion) needs well over a GB, and a smaller cache rendered the same
+    // upstream again and again - playback showed nothing for minutes while the CPU ran flat out (#46).
+    // About a fifth of RAM between them, 384 MB to 4 GB each (filled only as far as frames need).
+    long aheadMB = 384;
+    if (const char* e = std::getenv("STRATA_AHEAD_CACHE_MB"); e && *e) aheadMB = std::max(64L, std::atol(e));
+    else if (k > 0) aheadMB = (long)std::clamp(platform::physicalRamGB() * 0.2 * 1024 / k, 384.0, 4096.0);
     for (int i = 0; i < k; ++i) {
         EngineOptions ao;
-        ao.cacheBytes = size_t(384) << 20;
+        ao.cacheBytes = size_t(aheadMB) << 20;
         ao.threads = std::max(2, (hw + k - 1) / k);
         aheadEngines_.push_back(std::make_unique<Engine>(ao));
     }
@@ -373,13 +381,31 @@ void App::loadSettings() {
             askMatchProject = j.value("ask_match_project", askMatchProject);
             rightAnglePipes = j.value("graph_right_angle_pipes", rightAnglePipes);
             altDragCuts = j.value("graph_alt_drag_cuts", altDragCuts);
+            sidePorts = j.value("graph_side_ports", sidePorts);
+            graphSnapPx = std::clamp(j.value("graph_snap_px", graphSnapPx), 0.0f, 40.0f);
+            newNodeOnA = j.value("new_node_on_a", newNodeOnA);
+            graphHorizontal = j.value("graph_horizontal", graphHorizontal);
+            curvedPipes = j.value("graph_curved_pipes", curvedPipes);
+            pipeChannels = j.value("graph_pipe_channels", pipeChannels);
+            nodeTimes = j.value("graph_node_times", nodeTimes);
             middleDragZooms = j.value("middle_drag_zooms", middleDragZooms);
+            nav3d = j.value("nav_3d", nav3d);
+            up3d = j.value("up_3d", up3d);
+            autoProxy = j.value("viewer_auto_proxy", autoProxy);
             uncPaths = j.value("unc_paths", uncPaths);
             autosaveSecs = j.value("autosave_seconds", autosaveSecs);
             rotoShowPoints = j.value("roto_show_points", rotoShowPoints);
+            floatNewPanels = j.value("float_new_panels", floatNewPanels);
+            editHandlesDefault = std::max(0, j.value("edit_handles", editHandlesDefault));
             if (j.contains("ui_scale") && j["ui_scale"].is_number()) uiScaleSetting = j["ui_scale"].get<float>();
             if (j.contains("ui_theme") && j["ui_theme"].is_string()) {  // ("theme" was written by every save before: ignored)
                 themeName = j["ui_theme"].get<std::string>();
+                themeChosen = true;
+            }
+            // Preferences > Colours: the user's look over the theme (applied with the theme at start)
+            if (j.contains("ui_look") && j["ui_look"].is_object()) {
+                look() = lookFromJson(j["ui_look"]);
+                themeName = look().base;
                 themeChosen = true;
             }
             recentFiles.clear();
@@ -439,13 +465,27 @@ void App::saveSettings() {
     j["ask_match_project"] = askMatchProject;
     j["graph_right_angle_pipes"] = rightAnglePipes;
     j["graph_alt_drag_cuts"] = altDragCuts;
+    j["graph_side_ports"] = sidePorts;
+    j["graph_snap_px"] = graphSnapPx;
+    j["new_node_on_a"] = newNodeOnA;
+    j["graph_horizontal"] = graphHorizontal;
+    j["graph_curved_pipes"] = curvedPipes;
+    j["graph_pipe_channels"] = pipeChannels;
+    j["graph_node_times"] = nodeTimes;
     j["middle_drag_zooms"] = middleDragZooms;
+    j["nav_3d"] = nav3d;
+    j["up_3d"] = up3d;
+    j["viewer_auto_proxy"] = autoProxy;
     j["unc_paths"] = uncPaths;
     j["autosave_seconds"] = autosaveSecs;
     j["roto_show_points"] = rotoShowPoints;
+    j["float_new_panels"] = floatNewPanels;
+    j["edit_handles"] = editHandlesDefault;
     if (uiScaleSetting > 0) j["ui_scale"] = uiScaleSetting;
     else j.erase("ui_scale");
     if (themeChosen) j["ui_theme"] = themeName;
+    if (look() == builtinLook(look().base)) j.erase("ui_look");  // only changes from the theme are kept
+    else j["ui_look"] = lookToJson(look());
     j["recent_files"] = recentFiles;
     if (gpu::built()) j["use_gpu"] = gpu::enabled();  // a build without the GPU code keeps the saved choice
     j.erase("gpu");
@@ -556,9 +596,15 @@ void App::edit(std::function<void(Comp&)> fn) {
 
 std::string App::snapshot() const { return comp ? comp->toJson().dump() : "{}"; }
 
-void App::restore(const std::string& snap) {
+// An undo step made by a graph edit of a viewer's pipes (cut, disconnect, connect) is marked, so
+// undoing it puts those pipes back too (#46); other steps leave the viewers' routing alone.
+static const char kViewerPipesMark = '\x01';
+
+void App::restore(const std::string& snapIn) {
+    const bool viewerPipes = !snapIn.empty() && snapIn[0] == kViewerPipesMark;
+    const std::string snap = viewerPipes ? snapIn.substr(1) : snapIn;
     std::string keepView = viewed;
-    edit([this, snap, keepView](Comp&) {
+    edit([this, snap, keepView, viewerPipes](Comp&) {
         // Undo / redo don't re-route the viewers (as in the classic apps): their pipes, A / B and
         // wipe come back as they are now, and a viewer made since stays.
         struct Kept {
@@ -585,6 +631,7 @@ void App::restore(const std::string& snap) {
                 }
             }
             v->params.data = k.params;
+            if (viewerPipes) continue;  // (this step's own viewer pipes come back as they were)
             for (int i = 0; i < 10; ++i) {
                 Node* src = i < (int)k.ins.size() && !k.ins[i].empty() ? c->find(k.ins[i]) : nullptr;
                 c->setInput(v, i, src);
@@ -604,8 +651,8 @@ void App::restore(const std::string& snap) {
     });
 }
 
-void App::checkpoint() {
-    undo_.push_back(snapshot());
+void App::checkpoint(bool viewerPipes) {
+    undo_.push_back(viewerPipes ? kViewerPipesMark + snapshot() : snapshot());
     if (undo_.size() > (size_t)preferences.value("undo_size",100)) undo_.erase(undo_.begin());
     redo_.clear();
     dirty = true;
@@ -620,8 +667,8 @@ void App::pushUndoState(const std::string& before) {
 
 void App::undo() {
     if (undo_.empty()) return;
-    redo_.push_back(snapshot());
     std::string s = undo_.back();
+    redo_.push_back(!s.empty() && s[0] == kViewerPipesMark ? kViewerPipesMark + snapshot() : snapshot());
     undo_.pop_back();
     restore(s);
     message("undo");
@@ -629,8 +676,8 @@ void App::undo() {
 
 void App::redo() {
     if (redo_.empty()) return;
-    undo_.push_back(snapshot());
     std::string s = redo_.back();
+    undo_.push_back(!s.empty() && s[0] == kViewerPipesMark ? kViewerPipesMark + snapshot() : snapshot());
     redo_.pop_back();
     restore(s);
     message("redo");
@@ -665,27 +712,51 @@ uint64_t App::viewStamp(Engine& eng, Node* n, Node* b, double f, double sc) {
 
 void App::revalidateFrames() {
     // Called with the comp locked for writing: no render is using engine_ now.
-    const uint64_t before = editGen_.load();
     ++editGen_;
+    playPrimed_ = false;  // playing on after an edit: the frame playback needs comes first again (#46)
+    {
+        std::lock_guard<std::mutex> l(resM_);
+        if (frameCache_.empty()) return;
+    }
+    revalPending_ = true;
+    // A short pass here (the frames on screen next, mostly); the read-ahead threads check the rest
+    // before they render anything (#137: a long cache used to lose every frame past 15 ms).
+    static const double firstMs = std::getenv("STRATA_TEST_REVAL_MS") ? std::atof(std::getenv("STRATA_TEST_REVAL_MS")) : 15.0;  // (tests: 0)
+    revalStep(*engine_, firstMs);
+}
+
+// Cached frames an edit may have left as they were: a frame whose content stamp is still what the
+// comp would render now is kept (any generation: an undo gets the older frames back too). With the
+// comp locked (shared or exclusive). Returns true when every frame has been checked.
+bool App::revalStep(Engine& eng, double budgetMs) {
+    const uint64_t eg = editGen_.load();
+    const auto until = std::chrono::steady_clock::now() + std::chrono::microseconds((int64_t)(budgetMs * 1000));
+    int kept = 0, checked = 0;
+    bool all = true;
     std::lock_guard<std::mutex> l(resM_);
-    if (frameCache_.empty()) return;
-    const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(15);  // (a long cache: the rest re-render)
-    int kept = 0;
     for (auto& [key, cf] : frameCache_) {
-        if (cf.gen != before || !cf.content) continue;
-        if (std::chrono::steady_clock::now() > until) break;
-        Node* n = comp->find(key.first);
-        Node* b = cf.compare.empty() ? nullptr : comp->find(cf.compare);
+        if (cf.gen == eg || !cf.content || cf.checked == eg) continue;
+        if (std::chrono::steady_clock::now() > until) {
+            all = false;
+            break;
+        }
+        cf.checked = eg;
+        ++checked;
+        Node* n = comp ? comp->find(key.first) : nullptr;
+        Node* b = cf.compare.empty() || !comp ? nullptr : comp->find(cf.compare);
         if (!n || (!cf.compare.empty() && !b)) continue;
         try {
-            if (viewStamp(*engine_, n, b, key.second, cf.scale) == cf.content) {
-                cf.gen = editGen_;
+            if (viewStamp(eng, n, b, key.second, cf.scale) == cf.content) {
+                cf.gen = eg;
                 ++kept;
             }
         } catch (...) {
         }
     }
-    if (std::getenv("STRATA_DEBUG_AHEAD")) std::fprintf(stderr, "edit: kept %d of %zu cached frames\n", kept, frameCache_.size());
+    if (all && editGen_.load() == eg) revalPending_ = false;
+    if (std::getenv("STRATA_DEBUG_AHEAD") && checked)
+        std::fprintf(stderr, "edit: kept %d of %d checked (%zu cached frames)%s\n", kept, checked, frameCache_.size(), all ? "" : ", more to check");
+    return all;
 }
 
 static const bool kDebugEdits = std::getenv("WELDER_DEBUG_EDITS") != nullptr;
@@ -1027,9 +1098,11 @@ void App::auxLoop() {
     }
 }
 
-void App::setViewWindow(const Box& region, double scale) {
+void App::setViewWindow(const Box& region, double scale, bool exact) {
     {
         std::lock_guard<std::mutex> l(reqM_);
+        if (viewExact_ != exact) aheadCv_.notify_all();
+        viewExact_ = exact;
         if (region == viewRegion_ && scale == viewScale_) return;
         viewRegion_ = region;
         viewScale_ = scale;
@@ -1039,6 +1112,7 @@ void App::setViewWindow(const Box& region, double scale) {
 
 void App::requestView(bool force) {
     if (viewPaused && !force) return;
+    if (!playing) playPrimed_ = false;
     if (!editsPending() && takeCached(viewed, frame)) {
         if (onResult) onResult();
         return;
@@ -1123,6 +1197,7 @@ ViewResult App::renderView(Engine& eng, const std::string& nodeName, const std::
         Format fmt = n->format(eng, f);
         Box d = eng.dod(n, f);
         Box show = viewBox(fmt, d, sc, region);
+        r.whole = !show.empty() && show == viewBox(fmt, d, sc, Box());
         if (!show.empty()) r.image = renderCached(eng, n, f, show, &r.fromDisk);
         // A/B: the other node over the same pixels
         if (Node* b = !compare.empty() && compare != nodeName && comp ? comp->find(compare) : nullptr) {
@@ -1162,7 +1237,23 @@ void App::workerLoop() {
             target = viewScale_;
             region = viewRegion_;
             compare = compareNode_;
-            coarseAllowed = !playing;  // playback wants finished frames, not previews
+            coarseAllowed = !playing && autoProxy;  // playback wants finished frames, not previews
+        }
+        if (revalPending_) {
+            // an edit left cached frames to check: this one may well still be good (#137)
+            bool expected = false;
+            if (revalBusy_.compare_exchange_strong(expected, true)) {
+                try {
+                    auto cl = readComp("revalidate cached frames");
+                    revalStep(*engine_, 30.0);
+                } catch (...) {
+                }
+                revalBusy_ = false;
+            }
+            if (!precacheJob && takeCached(nodeName, f, gen)) {
+                if (onResult) onResult();
+                continue;
+            }
         }
         if (precacheJob) {
             // the next frame of the play range that isn't cached yet
@@ -1172,8 +1263,7 @@ void App::workerLoop() {
                 std::lock_guard<std::mutex> l(resM_);
                 for (int fr = (int)std::lround(a); fr <= (int)std::lround(b); ++fr) {
                     auto it = frameCache_.find({nodeName, fr});
-                    if (it == frameCache_.end() || it->second.gen != editGen_ || it->second.scale != target ||
-                        it->second.region != region || it->second.compare != compare) {
+                    if (!aheadFresh(nodeName, fr, target, region, compare)) {
                         next = fr;
                         break;
                     }
@@ -1212,6 +1302,7 @@ void App::workerLoop() {
                 std::this_thread::sleep_for(std::chrono::milliseconds(2));
             }
             if (takeCached(nodeName, f, gen)) {
+                playPrimed_ = true;
                 if (onResult) onResult();
                 continue;
             }
@@ -1231,6 +1322,37 @@ void App::workerLoop() {
             passes.push_back(target);
         }
 
+        // Playing: the frame playback waits for is this render's - the read-ahead leaves it alone instead of
+        // rendering it a second time, and while frames are slow it starts nothing new until this one is
+        // done, so the frame on screen next gets the whole machine (#46: with every read-ahead engine on
+        // its own frame, a slow node showed nothing for a long time after Play).
+        const bool claim = playing && std::fabs(f - std::round(f)) < 1e-9;
+        const std::pair<std::string, int> claimKey{nodeName, (int)std::lround(f)};
+        if (claim) {
+            std::lock_guard<std::mutex> l(resM_);
+            inflight_.insert(claimKey);
+        }
+        auto updateSlow = [&] {
+            auto pm = passMs_.find({nodeName, target});
+            slowFrames_ = pm != passMs_.end() && pm->second > 1000;
+        };
+        updateSlow();
+        if (!playing) playPrimed_ = false;  // (the next Play starts with the frame it needs)
+        mainPlayRender_ = claim;
+        struct Unclaim {
+            App* a;
+            bool on;
+            std::pair<std::string, int> k;
+            ~Unclaim() {
+                if (!on) return;
+                a->mainPlayRender_ = false;
+                {
+                    std::lock_guard<std::mutex> l(a->resM_);
+                    a->inflight_.erase(k);
+                }
+                a->aheadCv_.notify_all();
+            }
+        } unclaim{this, claim, claimKey};
         bool superseded = false;
         for (size_t pi = 0; pi < passes.size(); ++pi) {
             {
@@ -1312,6 +1434,8 @@ void App::workerLoop() {
             if (onResult) onResult();
         }
         busy_ = false;
+        updateSlow();
+        if (claim && !superseded) playPrimed_ = true;
         if (!superseded) {
             std::lock_guard<std::mutex> l(reqM_);
             if (doneGen_ < gen) doneGen_ = gen;
@@ -1401,7 +1525,8 @@ bool App::takeCached(const std::string& node, double f, uint64_t forGen) {
     result_ = c.r;
     result_.half = c.image;
     if (c.image) result_.image = unpackFrame(*c.image);
-    if (c.imageB) result_.imageB = unpackFrame(*c.imageB);
+    if (compare.empty() && !c.compare.empty()) result_.nodeB.clear();  // (A of an A/B frame: the plain view)
+    else if (c.imageB) result_.imageB = unpackFrame(*c.imageB);
     result_.serial = ++resultSerial_;
     shownScale_ = c.scale;  // (finer than asked, when servesView took a full-res frame)
     {
@@ -1539,16 +1664,35 @@ void App::setPrecache(bool on) {
 // same pixels (Full res just turned off: the frames rendered at full size still play, rather than
 // the first loop waiting on renders; the viewer draws any scale). The read-ahead (aheadFresh) still
 // wants the exact scale, so it replaces those frames with smaller ones as it goes.
+// The cached pixels cover what `region` would show: the same request, a larger one, or the whole
+// image (then any region; #137: zooming out in Full res, past the region it was rendered for,
+// re-rendered every frame).
+static bool regionServes(bool whole, const Box& have, const Box& want) {
+    if (have == want || whole) return true;
+    return !want.empty() && !have.empty() && have.intersect(want) == want;
+}
+
 bool App::servesView(const CachedFrame& c, double scale, const Box& region, const std::string& compare) const {
-    if (c.gen != editGen_ || c.compare != compare) return false;
-    if (c.scale == scale && c.region == region) return true;
-    return c.scale > scale && !region.empty() && c.region.intersect(region) == region;
+    // (a frame rendered with an A/B compare still holds A: it serves the plain view as well)
+    if (c.gen != editGen_ || (c.compare != compare && !compare.empty())) return false;
+    if (c.scale == scale) return regionServes(c.r.whole, c.region, region);
+    return c.scale > scale && regionServes(c.r.whole, c.region, region);
 }
 
 bool App::aheadFresh(const std::string& node, int f, double scale, const Box& region, const std::string& compare) {
     auto it = frameCache_.find({node, f});
-    return it != frameCache_.end() && it->second.gen == editGen_ && it->second.scale == scale &&
-           it->second.region == region && it->second.compare == compare;
+    if (it == frameCache_.end()) return false;
+    const CachedFrame& c = it->second;
+    if (!(c.gen == editGen_ && c.scale == scale && (c.compare == compare || compare.empty()) &&
+          regionServes(c.r.whole, c.region, region)))
+        return false;
+    // a region of interest: a frame holding far more (the whole image, cached before ROI went on) still
+    // shows, but is rendered again at the ROI's size, which plays faster (#126)
+    if (viewExact_ && !region.empty()) {
+        const Box have = c.region.empty() ? c.r.format.box() : c.region;
+        if ((double)have.area() > (double)region.area() * 1.5) return false;
+    }
+    return true;
 }
 
 void App::aheadLoop(int idx) {
@@ -1572,6 +1716,36 @@ void App::aheadLoop(int idx) {
             compare = compareNode_;
             dir = playDirSnap_ < 0 ? -1 : 1;
             play = playing;
+        }
+        if (revalPending_) {
+            // an edit left cached frames to check: keep the ones it didn't change before rendering any
+            // (one thread checks, the others wait for it rather than re-render frames that are fine)
+            bool expected = false;
+            if (revalBusy_.compare_exchange_strong(expected, true)) {
+                try {
+                    auto cl = readComp("revalidate cached frames");
+                    revalStep(E, 50.0);
+                } catch (...) {
+                }
+                revalBusy_ = false;
+                if (onResult) onResult();  // the timeline's cache line
+            } else {
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            }
+            continue;
+        }
+        // slow frames: the frame playback waits for comes first, on the whole machine (#46)
+        if (play && slowFrames_ && (mainPlayRender_ || !playPrimed_)) {
+            if (std::getenv("STRATA_DEBUG_AHEAD") && idx == 0) {
+                static int64_t lastSay = 0;
+                if (nowMs() - lastSay > 1000) {
+                    lastSay = nowMs();
+                    std::fprintf(stderr, "ahead: waiting for the frame playback needs (%s)\n", mainPlayRender_ ? "rendering" : "not shown yet");
+                }
+            }
+            std::unique_lock<std::mutex> l(reqM_);
+            aheadCv_.wait_for(l, std::chrono::milliseconds(20));
+            continue;
         }
         auto [ra, rb] = playRange();
         const int A = (int)std::lround(ra), B = (int)std::lround(rb), len = B - A + 1;
@@ -2729,6 +2903,8 @@ void App::startCameraSolve(const std::string& name) {
                  {"lens_mode", n->params.str("lens_mode", "none")},
                  {"k1", n->params.num("k1", 0, 0)},
                  {"k2", n->params.num("k2", 0, 0)}};
+    if (n->params.data.contains("links")) opts["links"] = n->params.data["links"];
+    if (n->params.data.contains("guides")) opts["guides"] = n->params.data["guides"];
     checkpoint();
     {
         std::lock_guard<std::mutex> l(trackM_);
@@ -2793,6 +2969,11 @@ void App::camSolveLoop(std::string name, json tracksJ, json opts, int w, int h) 
         o.lensMode = lm == "solve k1" ? "k1" : lm == "solve k1 k2" ? "k1k2" : lm == "known" ? "known" : "none";
         o.lens.k1 = opts.value("k1", 0.0);
         o.lens.k2 = opts.value("k2", 0.0);
+        if (opts.contains("links")) o.links = camsolve::linksFromJson(opts["links"]);
+        if (opts.contains("guides")) {
+            o.guideFocal = camsolve::focalFromGuides(camsolve::guidesFromJson(opts["guides"]), w, h, o.haperture);
+            if (o.guideFocal > 0 && o.focalMode == "unknown") say(name + ": the guides give a focal length of about " + std::to_string((int)std::lround(o.guideFocal)) + " mm; trying it first");
+        }
         o.cancelled = [this] { return trackCancel_.load(); };
         o.progress = [this](double t, const std::string& s) {
             {

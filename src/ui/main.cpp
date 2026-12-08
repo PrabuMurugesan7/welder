@@ -22,13 +22,16 @@
 #include <fstream>
 #include <map>
 #include <set>
+#include <iterator>
 #include <sstream>
 #include <atomic>
 #include <thread>
 #include <utility>
 
+#include "core/Process.h"
 #include "GL.h"
 #include "FontRendering.h"
+#include "Keymap.h"
 #include "Panels.h"
 #include "McpService.h"
 #include "ScriptRunner.h"
@@ -73,6 +76,7 @@ struct Options {
     bool quitAfterScript = false;
     double frame = -1;
     int width = 1600, height = 960;
+    bool sizeGiven = false;  // --size: that size, not the window's last size and position
     bool resetWorkspace = false;  // --reset-workspace: start with the default layout (forgets the saved one)
     bool safeMode = false;  // --safe-mode: no splash, no floating panels, the default layout (see main)
     int idScan = 0;  // --idscan <step px>: sweep the mouse over the window and report ImGui ID conflicts
@@ -104,6 +108,7 @@ Options parse(int argc, char** argv) {
         else if (a == "--size") {
             std::string s = next();
             std::sscanf(s.c_str(), "%dx%d", &o.width, &o.height);
+            o.sizeGiven = true;
         } else if (a == "--smoke") o.smoke = true;
         else if (o.smoke) o.smokeItems.push_back(a);
         else o.file = a;
@@ -112,6 +117,106 @@ Options parse(int argc, char** argv) {
 }
 
 std::string configDir() { return brand::configDir(); }
+
+// The main window's size, position and maximized state, kept between runs (#148) in <config>/window.json.
+// No file yet (the first start): the window opens maximized.
+struct WindowState {
+    bool have = false, maximized = true;
+    int x = 0, y = 0, w = 0, h = 0;
+};
+WindowState loadWindowState() {
+    WindowState s;
+    std::ifstream f(fs::path(configDir()) / "window.json");
+    if (!f) return s;
+    try {
+        json j = json::parse(f);
+        s.maximized = j.value("maximized", false);
+        s.x = j.value("x", 0);
+        s.y = j.value("y", 0);
+        s.w = j.value("w", 0);
+        s.h = j.value("h", 0);
+        s.have = s.w >= 320 && s.h >= 240;
+    } catch (...) {
+    }
+    return s;
+}
+void saveWindowState(GLFWwindow* win) {
+    if (glfwGetWindowAttrib(win, GLFW_ICONIFIED)) return;  // a minimized window: keep the last state
+    const bool maxed = glfwGetWindowAttrib(win, GLFW_MAXIMIZED) != 0;
+    json j = {{"maximized", maxed}};
+    if (maxed) {  // the size it restores to: what was saved before it was maximized
+        WindowState old = loadWindowState();
+        if (old.have) j.update({{"x", old.x}, {"y", old.y}, {"w", old.w}, {"h", old.h}});
+    } else {
+        int x = 0, y = 0, w = 0, h = 0;
+        glfwGetWindowPos(win, &x, &y);
+        glfwGetWindowSize(win, &w, &h);
+        j.update({{"x", x}, {"y", y}, {"w", w}, {"h", h}});
+    }
+    std::error_code ec;
+    fs::create_directories(configDir(), ec);
+    std::ofstream(fs::path(configDir()) / "window.json") << j.dump(1);
+}
+// Cinema mode (#145): a borderless window over the whole monitor it is on, the viewer alone in it.
+struct CinemaSaved {
+    int x = 0, y = 0, w = 0, h = 0;
+    bool maximized = false, overlays = true;
+    std::string maximizedPanel;
+};
+CinemaSaved gCinema;
+void setCinema(GLFWwindow* win, ui::UiState& ui, bool on) {
+    if (on == ui.cinema) return;
+    if (on) {
+        gCinema.maximized = glfwGetWindowAttrib(win, GLFW_MAXIMIZED) != 0;
+        if (gCinema.maximized) glfwRestoreWindow(win);
+        glfwGetWindowPos(win, &gCinema.x, &gCinema.y);
+        glfwGetWindowSize(win, &gCinema.w, &gCinema.h);
+        // the monitor under the window's centre
+        int n = 0;
+        GLFWmonitor** mons = glfwGetMonitors(&n);
+        GLFWmonitor* best = glfwGetPrimaryMonitor();
+        const int cx = gCinema.x + gCinema.w / 2, cy = gCinema.y + gCinema.h / 2;
+        for (int i = 0; i < n; ++i) {
+            int mx = 0, my = 0;
+            glfwGetMonitorPos(mons[i], &mx, &my);
+            const GLFWvidmode* m = glfwGetVideoMode(mons[i]);
+            if (m && cx >= mx && cx < mx + m->width && cy >= my && cy < my + m->height) best = mons[i];
+        }
+        int mx = 0, my = 0;
+        glfwGetMonitorPos(best, &mx, &my);
+        const GLFWvidmode* m = glfwGetVideoMode(best);
+        if (!m) return;
+        glfwSetWindowAttrib(win, GLFW_DECORATED, GLFW_FALSE);
+        glfwSetWindowPos(win, mx, my);
+        glfwSetWindowSize(win, m->width, m->height);
+        gCinema.maximizedPanel = ui.maximized;
+        gCinema.overlays = ui.viewer.overlays;
+        ui.maximized = "Viewer";
+        ui.viewer.overlays = false;
+    } else {
+        glfwSetWindowAttrib(win, GLFW_DECORATED, GLFW_TRUE);
+        glfwSetWindowPos(win, gCinema.x, gCinema.y);
+        glfwSetWindowSize(win, gCinema.w, gCinema.h);
+        if (gCinema.maximized) glfwMaximizeWindow(win);
+        ui.maximized = gCinema.maximizedPanel;
+        ui.viewer.overlays = gCinema.overlays;
+    }
+    ui.cinema = on;
+    ui.viewer.fitPending = true;
+    glfwPostEmptyEvent();
+}
+// The saved position, only when its title bar is on a monitor that is connected now.
+bool positionOnScreen(int x, int y, int w) {
+    int n = 0;
+    GLFWmonitor** mons = glfwGetMonitors(&n);
+    for (int i = 0; i < n; ++i) {
+        int mx = 0, my = 0, mw = 0, mh = 0;
+        glfwGetMonitorWorkarea(mons[i], &mx, &my, &mw, &mh);
+        const int cx = x + std::min(w, 200) / 2;
+        if (cx >= mx && cx < mx + mw && y + 10 >= my && y + 10 < my + mh) return true;
+    }
+    return false;
+}
 
 // classic default: viewer top-left with the timeline under it, node graph
 // below, properties on the right, node toolbar on the far left.
@@ -423,6 +528,46 @@ bool savePng(const std::string& path, int w, int h) {
     return stbi_write_png(path.c_str(), w, h, 4, flipped.data(), w * 4) != 0;
 }
 
+// Node names, labels, notes and text in any language the OS can write: the system's own fonts
+// for scripts Roboto lacks (CJK, Korean, Arabic, Hebrew, Thai, Indic ...), merged behind it.
+// Glyphs load on demand (ImGui's dynamic atlas), so only the characters used cost anything.
+// Each file is read once and shared by the three UI fonts. WELDER_NO_LANG_FONTS=1 turns it off.
+static void mergeLanguageFonts(ImGuiIO& io, float size) {
+    if (const char* e = std::getenv("WELDER_NO_LANG_FONTS"); e && *e == '1') return;
+    static std::vector<std::vector<char>> files;
+    static bool loaded = false;
+    if (!loaded) {
+        loaded = true;
+        const char* candidates[] = {
+#if defined(_WIN32)
+            "C:/Windows/Fonts/segoeui.ttf",  "C:/Windows/Fonts/msyh.ttc",   "C:/Windows/Fonts/YuGothM.ttc",
+            "C:/Windows/Fonts/malgun.ttf",   "C:/Windows/Fonts/Nirmala.ttf", "C:/Windows/Fonts/LeelawUI.ttf",
+            "C:/Windows/Fonts/seguisym.ttf",
+#elif defined(__APPLE__)
+            "/System/Library/Fonts/Supplemental/Arial Unicode.ttf", "/System/Library/Fonts/Hiragino Sans GB.ttc",
+            "/System/Library/Fonts/AppleSDGothicNeo.ttc", "/System/Library/Fonts/Supplemental/Arial.ttf",
+#else
+            "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf", "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+            "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc", "/usr/share/fonts/google-noto-cjk/NotoSansCJK-Regular.ttc",
+            "/usr/share/fonts/truetype/noto/NotoSansArabic-Regular.ttf", "/usr/share/fonts/truetype/noto/NotoSansHebrew-Regular.ttf",
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+#endif
+        };
+        for (const char* c : candidates) {
+            std::ifstream f(c, std::ios::binary);
+            if (!f) continue;
+            std::vector<char> d((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+            if (d.size() > 1024) files.push_back(std::move(d));
+        }
+    }
+    for (auto& d : files) {
+        ImFontConfig m;
+        m.MergeMode = true;
+        m.FontDataOwnedByAtlas = false;  // (shared by the three fonts; lives as long as the program)
+        io.Fonts->AddFontFromMemoryTTF(d.data(), (int)d.size(), size, &m);
+    }
+}
+
 std::string findFont(const std::string& exeDir) {
     for (fs::path p : {fs::path(exeDir) / "fonts", fs::path(exeDir) / ".." / "fonts", fs::path(exeDir) / ".." / "Resources" / "fonts",
                        fs::path(STRATA_SOURCE_DIR) / "third_party" / "fonts", fs::path(STRATA_SOURCE_DIR) / "third_party" / "imgui" / "fonts"}) {
@@ -541,6 +686,19 @@ int main(int argc, char** argv) {
     // Screenshot checks render offscreen. Keeping their native window hidden also
     // prevents desktop mouse movement from overriding the injected test input.
     if (useSplash || !opt.screenshot.empty()) glfwWindowHint(GLFW_VISIBLE, GLFW_FALSE);
+    // An interactive start without --size reopens the window as it was left (maximized the first time).
+    const bool restoreWindow = interactive && !opt.sizeGiven && !safeMode;
+    const WindowState winState = restoreWindow ? loadWindowState() : WindowState{};
+    if (restoreWindow && winState.have) {
+        opt.width = winState.w;
+        opt.height = winState.h;
+    }
+    const bool placeWindow = restoreWindow && winState.have && positionOnScreen(winState.x, winState.y, winState.w);
+    if (placeWindow) {
+        glfwWindowHint(GLFW_POSITION_X, winState.x);
+        glfwWindowHint(GLFW_POSITION_Y, winState.y);
+    }
+    if (restoreWindow && winState.maximized) glfwWindowHint(GLFW_MAXIMIZED, GLFW_TRUE);
     GLFWwindow* win = glfwCreateWindow(opt.width, opt.height, "Welder", nullptr, nullptr);
     if (!win) {
         splash::close(nullptr, 0);
@@ -608,12 +766,31 @@ int main(int argc, char** argv) {
     // settings (the disk cache size); screenshots run without a disk cache
     app.settingsPath = (fs::path(configDir()) / "settings.json").string();
     if (opt.screenshot.empty() || envFlag("STRATA_TEST_LOAD_PREFS")) app.loadSettings();
+    // the user's keyboard shortcuts (Help > Keyboard Shortcuts; tests: STRATA_TEST_KEYMAP=1 reads them too)
+    if (opt.screenshot.empty() || std::getenv("STRATA_TEST_KEYMAP")) keymap::load();
+    if (const char* u = std::getenv("STRATA_TEST_UP3D"); u && *u) app.up3d = u;  // screenshots: the 3D viewer's up axis
     if (const char* dc = std::getenv("STRATA_TEST_DISKCACHE"); dc && *dc && !opt.screenshot.empty()) {  // tests: a disk cache there
         app.setCacheDir(dc);
         app.setDiskCacheGB(1);
         app.diskCacheMinMs = 0;  // every frame goes to disk
     }
     ml::setAppDir(app.exeDir);
+    // dev mode: this install, and the dev build on it (if any)
+    app.devRoot = devmode::installRoot(app.exeDir);
+    if (!app.devRoot.empty() && opt.screenshot.empty()) {
+        devmode::cleanup(app.devRoot);  // what the last swap couldn't remove while it was in use
+        const devmode::Installed dev = devmode::loadInstalled(app.devRoot);
+        if (dev.active()) app.devLabel = dev.label();
+    }
+    if (const char* d = std::getenv("STRATA_TEST_DEVMODE_DIR"); d && *d) {  // tests: GitHub's answers from files
+        devmode::Fetcher::setOfflineDir(d);
+        if (const char* f = std::getenv("STRATA_TEST_DEVMODE_FIND"); f && *f && !app.devRoot.empty())
+        {
+            app.devFetcher.start(devmode::parseSource(f), app.devRoot, STRATA_VERSION);
+            for (int i = 0; i < 1200 && app.devFetcher.state() == devmode::Fetcher::State::Busy; ++i)
+                std::this_thread::sleep_for(std::chrono::milliseconds(50));  // (a screenshot shows the result)
+        }
+    }
     std::string font = findFont(app.exeDir);
     // UI scale. Windows / Linux report a HiDPI display through the content scale (window units are
     // pixels there), so text and spacing are scaled up by it. macOS works in points: a Retina
@@ -638,8 +815,11 @@ int main(int argc, char** argv) {
         const bool haveRegular = fs::exists(regular);
         ImFontConfig cfg=crispFontConfig();
         theme().regular = io.Fonts->AddFontFromFileTTF(haveRegular ? regular.c_str() : font.c_str(), 13.f * scale, &cfg);
+        mergeLanguageFonts(io, 13.f * scale);
         theme().medium = io.Fonts->AddFontFromFileTTF(font.c_str(), 13.f * scale, &cfg);
+        mergeLanguageFonts(io, 13.f * scale);
         theme().small = io.Fonts->AddFontFromFileTTF(font.c_str(), 11.5f * scale, &cfg);
+        mergeLanguageFonts(io, 11.5f * scale);
     }
 #ifdef _WIN32
     if(fs::exists("C:/Windows/Fonts/arial.ttf")) {
@@ -805,6 +985,11 @@ int main(int argc, char** argv) {
             applyTheme(ui.pendingTheme);
             applyPreferenceTheme(app);
             ui.pendingTheme.clear();
+            ui.pendingLook = false;
+        }
+        if (ui.pendingLook) {  // Preferences > Colours
+            applyLook();
+            ui.pendingLook = false;
         }
         if (ui.loadWorkspace) {  // Workspace > a saved workspace (Shift+F1-F6): its layout, between frames (#103)
             const int slot = ui.loadWorkspace;
@@ -861,9 +1046,11 @@ int main(int argc, char** argv) {
         // While a panel is maximized the dockspace is only kept alive (not drawn): the
         // docked panels keep their places and come back untouched on restore.
         lockTimelineHeight();  // only the viewer and node graph resize; the timeline keeps its height
-        ImGui::DockSpaceOverViewport(dock, vp, ui.maximized.empty() ? 0 : ImGuiDockNodeFlags_KeepAliveOnly);
+        // (#165) a panel maximized on another monitor's window leaves the main window's layout as it is
+        static bool maxInMain = true;
+        ImGui::DockSpaceOverViewport(dock, vp, ui.maximized.empty() || !maxInMain ? 0 : ImGuiDockNodeFlags_KeepAliveOnly);
         mark("frame setup");
-        drawMenuBar(app, ui);
+        if (!ui.cinema) drawMenuBar(app, ui);
         if (!app.panelsToExpand.empty()) ui.closedPanels.erase("Properties");
         mark("menu bar");
         {
@@ -877,8 +1064,23 @@ int main(int argc, char** argv) {
             static std::string focusedPanel;            // and the panel that had keyboard focus
             static std::string restored;
             static int reselect = 0;
+            // Panels on other monitors (torn off into windows of their own) stay as they are while a
+            // panel is maximized: a maximized viewer on the left screen kept the node graph on the right
+            // one (#165). A panel maximized out there fills its own window's area, not the main one.
+            static std::set<std::string> elsewhere;  // panels in other OS windows than the maximized one
+            static ImVec2 maxPos, maxSize;           // where a panel maximized outside the main window goes
             const bool justMaximized = lastMax != ui.maximized;
             if (justMaximized && !ui.maximized.empty() && lastMax.empty()) {
+                elsewhere.clear();
+                ImGuiWindow* mw = ImGui::FindWindowByName(ui.maximized.c_str());
+                const ImGuiViewport* host = mw && mw->Viewport && mw->WasActive ? mw->Viewport : vp;
+                maxInMain = host == vp || ui.cinema;
+                if (maxInMain) host = vp;
+                maxPos = host->WorkPos;
+                maxSize = host->WorkSize;
+                for (const char* n : kPanelNames)
+                    if (ImGuiWindow* w = ImGui::FindWindowByName(n); w && w->WasActive && w->Viewport && w->Viewport != host)
+                        elsewhere.insert(n);
                 shownTabs.clear();
                 for (const char* n : kPanelNames)
                     if (ImGuiWindow* w = ImGui::FindWindowByName(n); w && w->DockNode && w->DockNode->TabBar &&
@@ -891,22 +1093,30 @@ int main(int argc, char** argv) {
                 restored = lastMax;
                 reselect = 2;  // once the hidden panels are back in their dock areas: their tabs and focus as they were
             }
+            if (ui.maximized.empty()) {
+                elsewhere.clear();
+                maxInMain = true;
+            }
             lastMax = ui.maximized;
-            // a maximized viewer keeps the timeline under it
-            const bool viewerMax = ui.maximized == "Viewer" && !ui.soloTab && !ui.closedPanels.count("Timeline");
-            const float tlH = viewerMax ? std::min(timelineHeight(), vp->WorkSize.y * 0.5f) : 0.0f;  // (+ its title bar)
+            // the area the maximized panel fills: the main window's, or (maximized out on another
+            // monitor) the window it was in when it was maximized
+            const ImVec2 areaPos = maxInMain ? vp->WorkPos : maxPos, areaSize = maxInMain ? vp->WorkSize : maxSize;
+            // a maximized viewer keeps the timeline under it (when the timeline was beside it)
+            const bool viewerMax = ui.maximized == "Viewer" && !ui.cinema && !ui.soloTab && !ui.closedPanels.count("Timeline") && !elsewhere.count("Timeline");  // (cinema: no timeline)
+            const float tlH = viewerMax ? std::min(timelineHeight() + ImGui::GetFrameHeight(), areaSize.y * 0.5f) : 0.0f;  // (+ its title bar)
             for (auto& p : kPanels) {
                 if(std::string(p.name)=="Messages" && !messagePanelVisible())continue;
                 const bool viewer = std::strcmp(p.name, "Viewer") == 0;
                 if (!viewer && ui.closedPanels.count(p.name)) continue;
                 const bool timelineUnder = viewerMax && std::string(p.name) == "Timeline";
-                if (!ui.maximized.empty() && ui.maximized != p.name && !timelineUnder) continue;
+                const bool keep = elsewhere.count(p.name) > 0;  // on another monitor: drawn as usual
+                if (!ui.maximized.empty() && ui.maximized != p.name && !timelineUnder && !keep) continue;
                 if (timelineUnder) {
-                    ImGui::SetNextWindowPos(ImVec2(vp->WorkPos.x, vp->WorkPos.y + vp->WorkSize.y - tlH), ImGuiCond_Always);
-                    ImGui::SetNextWindowSize(ImVec2(vp->WorkSize.x, tlH), ImGuiCond_Always);
-                } else if (!ui.maximized.empty()) {
-                    ImGui::SetNextWindowPos(vp->WorkPos, ImGuiCond_Always);
-                    ImGui::SetNextWindowSize(ImVec2(vp->WorkSize.x, vp->WorkSize.y - tlH), ImGuiCond_Always);
+                    ImGui::SetNextWindowPos(ImVec2(areaPos.x, areaPos.y + areaSize.y - tlH), ImGuiCond_Always);
+                    ImGui::SetNextWindowSize(ImVec2(areaSize.x, tlH), ImGuiCond_Always);
+                } else if (!ui.maximized.empty() && ui.maximized == p.name) {
+                    ImGui::SetNextWindowPos(areaPos, ImGuiCond_Always);
+                    ImGui::SetNextWindowSize(ImVec2(areaSize.x, areaSize.y - tlH), ImGuiCond_Always);
                     if (justMaximized) ImGui::SetNextWindowFocus();
                 }
                 if (ui.maximized.empty() && !viewer) PaneMenu::setPanelClass();
@@ -1582,9 +1792,11 @@ int main(int argc, char** argv) {
                 for (auto& m : app.log) std::printf("ACTION log: %s\n", m.c_str());
         }
         // STRATA_TEST_KEYS=tok;tok;...: one step every 12 frames from frame 15, then the viewers' routing is
-        // printed. Tokens: "at=x,y" (move the mouse), "sel=Node" (select it), "key=[ctrl+][shift+]K"
-        // (K: a digit, a letter, "grave", f1-f12), "click=x,y", "dclick=x,y" (double),
-        // "rclick=x,y" (right), "drag=x0,y0,x1,y1", "circle=cx,cy,r" (a drag round a circle).
+        // printed. Tokens: "at=x,y" (move the mouse), "sel=Node" (select it), "key=[ctrl+][alt+][shift+]K"
+        // (K: a digit, a letter, "grave", f1-f12), "click=x,y", "dclick=x,y" (double), "ctrlclick=x,y", "shiftclick=x,y",
+        // "rclick=x,y" (right), "drag=x0,y0,x1,y1", "circle=cx,cy,r" (a drag round a circle), "float=Node" (its floating
+        // window), "prefs=N" (Preferences on tab N), "look=name" (a theme's look), "lookjson={...}" (look values),
+        // "viewer=fstop,gamma,saturation", "lookprint", "lookpreset=save|load|delete:name".
         bool keysTest = false;
         if (const char* tk = std::getenv("STRATA_TEST_KEYS"); tk && *tk && !opt.screenshot.empty()) {
             std::vector<std::string> toks;
@@ -1597,14 +1809,26 @@ int main(int argc, char** argv) {
             keysTest = frameCount < end + 30;
             ImGuiIO& tio = ImGui::GetIO();
             static ImGuiKey held = ImGuiKey_None;
-            static bool heldShift = false, heldCtrl = false;
+            static bool heldShift = false, heldCtrl = false, heldAlt = false;
             static float drag[4] = {0, 0, 0, 0};
+            static std::vector<float> gstroke;  // gdrag / gstroke: the path (screen)
             static bool dragging = false;
             if (frameCount >= start && frameCount < end) {
                 const int step = (frameCount - start) / per, k = (frameCount - start) % per;
                 const std::string& t = toks[step];
                 const size_t eq = t.find('=');
-                const std::string what = t.substr(0, eq), arg = eq == std::string::npos ? "" : t.substr(eq + 1);
+                std::string what = t.substr(0, eq), arg = eq == std::string::npos ? "" : t.substr(eq + 1);
+                // gclick / gdclick / grclick / gctrlclick / gshiftclick=x,y: the same, at a node graph point
+                if (what.size() > 1 && what[0] == 'g' && (what.substr(1) == "click" || what.substr(1) == "dclick" || what.substr(1) == "rclick" ||
+                                                          what.substr(1) == "ctrlclick" || what.substr(1) == "shiftclick")) {
+                    float gx = 0, gy = 0;
+                    std::sscanf(arg.c_str(), "%f,%f", &gx, &gy);
+                    const GraphState& g = ui.graph;
+                    char sb[64];
+                    std::snprintf(sb, sizeof sb, "%f,%f", g.canvasOrigin.x + (gx - g.pan.x) * g.zoom, g.canvasOrigin.y + (gy - g.pan.y) * g.zoom);
+                    what = what.substr(1);
+                    arg = sb;
+                }
                 if (k == 0) {
                     if (what == "at") {
                         float x = 0, y = 0;
@@ -1622,6 +1846,8 @@ int main(int argc, char** argv) {
                         std::string kk = arg;
                         heldCtrl = kk.rfind("ctrl+", 0) == 0;
                         if (heldCtrl) kk = kk.substr(5);
+                        heldAlt = kk.rfind("alt+", 0) == 0;  // (ctrl+ alt+ shift+, in that order)
+                        if (heldAlt) kk = kk.substr(4);
                         heldShift = kk.rfind("shift+", 0) == 0;
                         if (heldShift) kk = kk.substr(6);
                         held = ImGuiKey_None;
@@ -1632,14 +1858,41 @@ int main(int argc, char** argv) {
                         else if (kk == "end") held = ImGuiKey_End;
                         else if (kk == "enter") held = ImGuiKey_Enter;
                         else if (kk == "delete") held = ImGuiKey_Delete;
+                        else if (kk == "space") held = ImGuiKey_Space;
+                        else if (kk == "left") held = ImGuiKey_LeftArrow;
+                        else if (kk == "right") held = ImGuiKey_RightArrow;
+                        else if (kk == "home") held = ImGuiKey_Home;
+                        else if (kk == "esc") held = ImGuiKey_Escape;
                         else if (kk.size() >= 2 && kk[0] == 'f' && std::atoi(kk.c_str() + 1) >= 1 && std::atoi(kk.c_str() + 1) <= 12)
                             held = (ImGuiKey)(ImGuiKey_F1 + std::atoi(kk.c_str() + 1) - 1);
                         if (heldCtrl) { tio.AddKeyEvent(ImGuiMod_Ctrl, true); tio.AddKeyEvent(ImGuiKey_LeftCtrl, true); }
                         if (heldShift) { tio.AddKeyEvent(ImGuiMod_Shift, true); tio.AddKeyEvent(ImGuiKey_LeftShift, true); }
-                    } else if (what == "click" || what == "dclick" || what == "rclick") {
+                        if (heldAlt) { tio.AddKeyEvent(ImGuiMod_Alt, true); tio.AddKeyEvent(ImGuiKey_LeftAlt, true); }
+                    } else if (what == "keymap") {  // keymap=action.id: its keys now, and the preset
+                        std::printf("KEYS keymap %s: '%s' preset '%s'\n", arg.c_str(), keymap::label(arg.c_str()), keymap::presetName().c_str());
+                    } else if (what == "keypreset") {  // keypreset=Blender style
+                        std::string err;
+                        if (!keymap::applyPreset(app, arg, &err)) std::printf("KEYS keypreset failed: %s\n", err.c_str());
+                        std::printf("KEYS keypreset %s: nav %s up %s\n", arg.c_str(), app.nav3d.c_str(), app.up3d.c_str());
+                    } else if (what == "keyset") {  // keyset=action.id:Keys (as the editor sets them)
+                        const size_t c = arg.find(':');
+                        keymap::set(arg.substr(0, c), keymap::parseKeys(c == std::string::npos ? "" : arg.substr(c + 1)));
+                    } else if (what == "keyconflicts") {  // keyconflicts=action.id
+                        std::string cs;
+                        for (auto& x : keymap::conflicts(arg)) cs += x + "; ";
+                        std::printf("KEYS conflicts %s: %s\n", arg.c_str(), cs.c_str());
+                    } else if (what == "showkeys") {  // Help > Keyboard Shortcuts
+                        ui.showShortcuts = true;
+                    } else if (what == "exportsettings" || what == "importsettings") {  // =path
+                        std::string err;
+                        const bool ok = what == "exportsettings" ? keymap::exportSettings(app, arg, &err) : keymap::importSettings(app, arg, &err);
+                        std::printf("KEYS %s %d %s\n", what.c_str(), (int)ok, err.c_str());
+                    } else if (what == "click" || what == "dclick" || what == "rclick" || what == "ctrlclick" || what == "shiftclick") {
                         float x = 0, y = 0;
                         std::sscanf(arg.c_str(), "%f,%f", &x, &y);
                         tio.AddMousePosEvent(x, y);
+                        if (what == "ctrlclick") { tio.AddKeyEvent(ImGuiMod_Ctrl, true); tio.AddKeyEvent(ImGuiKey_LeftCtrl, true); }
+                        if (what == "shiftclick") { tio.AddKeyEvent(ImGuiMod_Shift, true); tio.AddKeyEvent(ImGuiKey_LeftShift, true); }
                     } else if (what == "circle") {  // circle=cx,cy,r: a drag once round a circle (freehand drawing)
                         std::sscanf(arg.c_str(), "%f,%f,%f", &drag[0], &drag[1], &drag[2]);
                         tio.AddMousePosEvent(drag[0] + drag[2], drag[1]);
@@ -1682,6 +1935,24 @@ int main(int argc, char** argv) {
                         tio.AddKeyEvent(ImGuiKey_LeftAlt, arg == "1");
                     } else if (what == "rightangle") {  // Preferences: right-angle pipes on (1) / off (0)
                         app.rightAnglePipes = arg == "1";
+                    } else if (what == "sideports") {  // Preferences: A and mask inputs on the side on (1) / off (0)
+                        app.sidePorts = arg == "1";
+                    } else if (what == "horizontal") {  // Preferences: the graph flows left to right (1) / top to bottom (0)
+                        app.graphHorizontal = arg == "1";
+                    } else if (what == "curved") {  // Preferences: curved pipes on (1) / off (0)
+                        app.curvedPipes = arg == "1";
+                    } else if (what == "gat") {  // gat=x,y: the mouse to that node graph point (then click / dclick / rclick)
+                        float gx = 0, gy = 0;
+                        std::sscanf(arg.c_str(), "%f,%f", &gx, &gy);
+                        const GraphState& g = ui.graph;
+                        tio.AddMousePosEvent(g.canvasOrigin.x + (gx - g.pan.x) * g.zoom, g.canvasOrigin.y + (gy - g.pan.y) * g.zoom);
+                    } else if (what == "bdrop") {  // a backdrop's place and size
+                        if (Node* n = app.node(arg))
+                            std::printf("KEYS bdrop %s %g,%g %gx%g collapsed %d label '%s'\n", arg.c_str(), n->ui.value("x", 0.0), n->ui.value("y", 0.0),
+                                        n->ui.value("w", 0.0), n->ui.value("h", 0.0), (int)n->ui.value("collapsed", false),
+                                        n->params.str("label", "").c_str());
+                    } else if (what == "ports") {  // where a node's inputs come in (side and graph position)
+                        std::printf("KEYS ports %s: %s\n", arg.c_str(), graphPortsText(app, arg).c_str());
                     } else if (what == "inputs") {  // a node's inputs, by name
                         if (Node* in = app.node(arg)) {
                             std::string s;
@@ -1706,6 +1977,33 @@ int main(int argc, char** argv) {
                                     ui.versionFree.c_str());
                     } else if (what == "open") {  // a node's panel opened (as a double-click does)
                         app.openPanel(arg);
+                    } else if (what == "float") {  // a node's floating property window
+                        openFloatPanel(app, ui, arg);
+                    } else if (what == "prefs") {  // Preferences, on a tab (0 General, 1 Colours)
+                        ui.showPrefs = true;
+                        ui.prefsTab = std::atoi(arg.c_str());
+                    } else if (what == "look") {  // a built-in theme's look ("linux"), as Preferences picks it
+                        look() = builtinLook(arg);
+                        if (arg == "linux") app.newNodeOnA = true;
+                        ui.pendingLook = true;
+                    } else if (what == "lookjson") {  // look values over the current ones ({"shape":"pill",...})
+                        json j = lookToJson(look());
+                        try {
+                            j.update(json::parse(arg));
+                        } catch (...) {
+                        }
+                        look() = lookFromJson(j);
+                        ui.pendingLook = true;
+                    } else if (what == "lookprint") {  // the look in use, as saved
+                        std::printf("KEYS look %s\n", lookToJson(look()).dump().c_str());
+                    } else if (what == "lookpreset") {  // save:name / load:name / delete:name (Preferences > Colours)
+                        const std::string op = arg.substr(0, arg.find(':')), nm = arg.substr(arg.find(':') + 1);
+                        std::string e;
+                        const bool ok = op == "save" ? saveLookPreset(nm, &e) : op == "load" ? loadLookPreset(nm, &e) : deleteLookPreset(nm);
+                        if (op == "load") ui.pendingLook = true;
+                        std::printf("KEYS lookpreset %s %s %d %s\n", op.c_str(), nm.c_str(), (int)ok, e.c_str());
+                    } else if (what == "viewer") {  // the viewer's gain / gamma / saturation: f,g,s
+                        std::sscanf(arg.c_str(), "%f,%f,%f", &ui.viewer.fstop, &ui.viewer.gamma, &ui.viewer.saturation);
                     } else if (what == "frame") {  // go to a frame
                         app.frame = std::atof(arg.c_str());
                         app.requestView();
@@ -1729,6 +2027,28 @@ int main(int argc, char** argv) {
                         std::string sel;
                         for (auto& x : app.selection) sel += x + " ";
                         std::printf("KEYS   selected [%s] hover panel '%s' mouse %.0f,%.0f popup %d hoveredWin %s\n", sel.c_str(), ui.hoverPanel.c_str(), tio.MousePos.x, tio.MousePos.y, (int)ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopupId), GImGui->HoveredWindow ? GImGui->HoveredWindow->Name : "-");
+                    } else if (what == "ctrl") {  // Ctrl held (1) or let go (0)
+                        tio.AddKeyEvent(ImGuiMod_Ctrl, arg == "1");
+                        tio.AddKeyEvent(ImGuiKey_LeftCtrl, arg == "1");
+                    } else if (what == "gdrag" || what == "gstroke") {
+                        // gdrag=x0,y0,x1,y1 in node graph units; gstroke=x0,y0,x1,y1,...: a drag through
+                        // each point in turn (an Alt+drag cut's freehand path)
+                        gstroke.clear();
+                        for (size_t q = 0; q <= arg.size();) {
+                            size_t e = arg.find(',', q);
+                            if (e == std::string::npos) e = arg.size();
+                            gstroke.push_back((float)std::atof(arg.substr(q, e - q).c_str()));
+                            q = e + 1;
+                        }
+                        const GraphState& g = ui.graph;
+                        for (size_t q = 0; q + 1 < gstroke.size(); q += 2) {
+                            gstroke[q] = g.canvasOrigin.x + (gstroke[q] - g.pan.x) * g.zoom;
+                            gstroke[q + 1] = g.canvasOrigin.y + (gstroke[q + 1] - g.pan.y) * g.zoom;
+                        }
+                        if (gstroke.size() >= 4) {
+                            tio.AddMousePosEvent(gstroke[0], gstroke[1]);
+                            dragging = true;
+                        }
                     } else if (what == "dragnode") {  // dragnode=Node,dx,dy: drag a node by its middle, dx / dy in screen pixels
                         char nm[128] = {};
                         float dx = 0, dy = 0;
@@ -1751,11 +2071,17 @@ int main(int argc, char** argv) {
                     if (held != ImGuiKey_None) tio.AddKeyEvent(held, false);
                     if (heldCtrl) { tio.AddKeyEvent(ImGuiMod_Ctrl, false); tio.AddKeyEvent(ImGuiKey_LeftCtrl, false); }
                     if (heldShift) { tio.AddKeyEvent(ImGuiMod_Shift, false); tio.AddKeyEvent(ImGuiKey_LeftShift, false); }
+                    if (heldAlt) { tio.AddKeyEvent(ImGuiMod_Alt, false); tio.AddKeyEvent(ImGuiKey_LeftAlt, false); }
                     held = ImGuiKey_None;
-                } else if (what == "click" && k == 2) {
+                } else if ((what == "click" || what == "ctrlclick" || what == "shiftclick") && k == 2) {
                     tio.AddMouseButtonEvent(0, true);
-                } else if (what == "click" && k == 4) {
+                } else if ((what == "click" || what == "ctrlclick" || what == "shiftclick") && k == 4) {
                     tio.AddMouseButtonEvent(0, false);
+                } else if ((what == "ctrlclick" || what == "shiftclick") && k == 6) {
+                    tio.AddKeyEvent(ImGuiMod_Ctrl, false);
+                    tio.AddKeyEvent(ImGuiKey_LeftCtrl, false);
+                    tio.AddKeyEvent(ImGuiMod_Shift, false);
+                    tio.AddKeyEvent(ImGuiKey_LeftShift, false);
                 } else if (what == "dclick" && (k == 2 || k == 4)) {  // two quick clicks
                     tio.AddMouseButtonEvent(0, true);
                 } else if (what == "dclick" && (k == 3 || k == 5)) {
@@ -1770,6 +2096,19 @@ int main(int argc, char** argv) {
                         const float a = (k - 1) / 9.0f * 6.2831853f;
                         tio.AddMousePosEvent(drag[0] + drag[2] * std::cos(a), drag[1] + drag[2] * std::sin(a));
                     } else if (k == 11) {
+                        tio.AddMouseButtonEvent(0, false);
+                        dragging = false;
+                    }
+                } else if ((what == "gdrag" || what == "gstroke") && dragging) {
+                    const int pts = (int)gstroke.size() / 2;
+                    if (k == 2) tio.AddMouseButtonEvent(0, true);
+                    else if (k > 2 && k < 10) {  // along the path, through each point
+                        const float u = (k - 2) / 7.0f * (pts - 1);
+                        const int s0 = std::min(pts - 2, (int)u);
+                        const float f = u - s0;
+                        tio.AddMousePosEvent(gstroke[2 * s0] + (gstroke[2 * s0 + 2] - gstroke[2 * s0]) * f,
+                                             gstroke[2 * s0 + 1] + (gstroke[2 * s0 + 3] - gstroke[2 * s0 + 1]) * f);
+                    } else if (k == 10) {
                         tio.AddMouseButtonEvent(0, false);
                         dragging = false;
                     }
@@ -1874,6 +2213,44 @@ int main(int argc, char** argv) {
                         std::printf("DRAG %s translate %s\n", n->name.c_str(), n->params.has("translate") ? n->params.data["translate"].dump().substr(0, 120).c_str() : "-");
                 }
         }
+        // STRATA_TEST_PEN=x,y: a pen's moves at that window position (#104): side button (middle) drag,
+        // then the tip (left) down too, then Ctrl held; prints the 2D and 3D viewers' view after each
+        bool penTest = false;
+        if (const char* tp = std::getenv("STRATA_TEST_PEN"); tp && *tp && !opt.screenshot.empty()) {
+            float x = 0, y = 0;
+            std::sscanf(tp, "%f,%f", &x, &y);
+            ImGuiIO& tio = ImGui::GetIO();
+            penTest = frameCount < 80;
+            static float px = 0, py = 0;
+            auto report = [&](const char* what) {
+                const View3DState& d = ui.v3d;
+                std::printf("PEN %s: 2D zoom %.3f pan %.1f %.1f | 3D dist %.3f yaw %.2f pitch %.2f coi %.3f %.3f %.3f\n", what, ui.viewer.zoom,
+                            ui.viewer.pan.x, ui.viewer.pan.y, d.dist, d.yaw, d.pitch, d.coi[0], d.coi[1], d.coi[2]);
+                std::fflush(stdout);
+            };
+            if (frameCount == 18) {
+                px = x, py = y;
+                tio.AddMousePosEvent(px, py);
+                report("start");
+            } else if (frameCount == 20) tio.AddMouseButtonEvent(2, true);
+            else if (frameCount > 20 && frameCount <= 30) tio.AddMousePosEvent(px += 4, py);
+            else if (frameCount == 31) report("middle drag");
+            else if (frameCount == 32) tio.AddMouseButtonEvent(0, true);
+            else if (frameCount > 32 && frameCount <= 42) tio.AddMousePosEvent(px, py -= 4);
+            else if (frameCount == 43) {
+                tio.AddMouseButtonEvent(0, false);
+                report("middle + left");
+            } else if (frameCount == 45) {
+                tio.AddKeyEvent(ImGuiMod_Ctrl, true);
+                tio.AddKeyEvent(ImGuiKey_LeftCtrl, true);
+            } else if (frameCount > 46 && frameCount <= 56) tio.AddMousePosEvent(px += 4, py);
+            else if (frameCount == 57) {
+                tio.AddMouseButtonEvent(2, false);
+                tio.AddKeyEvent(ImGuiMod_Ctrl, false);
+                tio.AddKeyEvent(ImGuiKey_LeftCtrl, false);
+                report("ctrl + middle");
+            }
+        }
         // STRATA_TEST_FLOWPAINT=x0,y0,x1,y1: drag a curved stroke between two window positions
         // (Ctrl held when x0 is negative: erase), then print the FlowField's strokes
         bool flowTest = false;
@@ -1964,6 +2341,13 @@ int main(int argc, char** argv) {
                     vanishCamButton(app, vn, "vcam_scene3d");
                 }
             }
+            if (frameCount == start + per * (int)items.size() + 15) {  // STRATA_TEST_VANISH_ABC=<file>: the Alembic export
+                if (const char* abc = std::getenv("STRATA_TEST_VANISH_ABC"); abc && *abc && vn) {
+                    const bool ok = exportAlembicTo(app, vn, abc);
+                    std::printf("VANISH abc %s %s\n", ok ? "wrote" : "failed", app.status.c_str());
+                    std::fflush(stdout);
+                }
+            }
             if (frameCount == start + per * (int)items.size() + 20 && std::getenv("STRATA_TEST_VANISH_EXPORT"))
                 for (auto& n : app.comp->nodes) {
                     if (n->type == "Camera") std::printf("VANISH export %s %s\n", n->name.c_str(), n->params.data.dump().c_str());
@@ -2041,8 +2425,48 @@ int main(int argc, char** argv) {
                                         geo.c_str(), it.value("text", "").c_str());
                         }
         }
+        // STRATA_TEST_ROI=x1,y1,x2,y2: the viewer's region of interest (a screenshot shows only that rendered)
+        if (const char* tr = std::getenv("STRATA_TEST_ROI"); tr && frameCount <= 3) {
+            int x1, y1, x2, y2;
+            if (std::sscanf(tr, "%d,%d,%d,%d", &x1, &y1, &x2, &y2) == 4) {
+                ui.viewer.roi = Box(x1, y1, x2, y2);
+                ui.viewer.roiEnabled = true;
+                ui.viewer.reqRegion = Box();
+            }
+        }
+        // STRATA_TEST_HOLD=<seconds> (with STRATA_TEST_ZOOM=<z>): sit on the frame at that zoom and
+        // print each second whether the viewer is still rendering (#125: a viewer that never settles)
+        bool holdTest = false;
+        if (const char* th = std::getenv("STRATA_TEST_HOLD"); th && *th && !opt.screenshot.empty()) {
+            static double h0 = -1;
+            static int lastSec = -1, serials = 0;
+            static uint64_t lastSerial = 0;
+            if (const char* tz = std::getenv("STRATA_TEST_ZOOM"); tz && frameCount >= 5) {
+                ui.viewer.zoom = (float)std::atof(tz);
+                ui.viewer.fitPending = false;
+                ui.viewer.checkOnScreen = false;
+            }
+            if (h0 < 0 && frameCount == 6) h0 = glfwGetTime();
+            if (h0 >= 0) {
+                const double el = glfwGetTime() - h0;
+                const ViewResult r = app.result();
+                if (r.serial != lastSerial) {
+                    lastSerial = r.serial;
+                    ++serials;
+                }
+                if ((int)el > lastSec) {
+                    lastSec = (int)el;
+                    std::printf("HOLD %ds: rendering %d, results so far %d, last %.0f ms, scale %g, zoom %.2f\n", lastSec, (int)app.rendering(), serials,
+                                app.lastRenderMs(), r.scale, ui.viewer.zoom);
+                    std::fflush(stdout);
+                }
+                holdTest = el < std::atof(th);
+            } else {
+                holdTest = true;
+            }
+        }
         // STRATA_TEST_PLAY=<seconds>: play from the first frame, then report the frames shown per second
-        bool playTest = false;
+        bool playTest = holdTest;
         if (const char* tp = std::getenv("STRATA_TEST_PLAY"); tp && *tp && !opt.screenshot.empty()) {
             static double t0 = -1, secs = std::atof(tp), last = -1e9;
             static int shown = 0, loops = 0;
@@ -2056,7 +2480,11 @@ int main(int argc, char** argv) {
                 ui.viewer.fitPending = false;
                 ui.viewer.checkOnScreen = false;
             }
-            if (t0 < 0 && frameCount == 10) {
+            if (t0 < 0) playTest = true;  // (not done before it starts)
+            // STRATA_TEST_PLAY_SHOWN: Play only once the first frame is on screen (as a person would, #46)
+            static const bool waitShown = std::getenv("STRATA_TEST_PLAY_SHOWN") != nullptr;
+            if (waitShown && t0 < 0) ui.viewer.fullRes = true;  // (that frame in Full res)
+            if (t0 < 0 && (waitShown ? frameCount >= 10 && app.result().image && app.result().scale == 1 && !app.rendering() : frameCount == 10)) {
                 t0 = glfwGetTime();
                 app.frame = app.playRange().first;
                 app.playing = true;
@@ -2074,6 +2502,25 @@ int main(int argc, char** argv) {
                     std::printf("PLAYSEC %d: %d fps (full res %s, scale %g), frame %g, showing %g, rendering %d, edits pending %d\n", sec, secShown, ui.viewer.resolutionDivisor == 1 ? "on" : "off", ui.viewer.reqScale, app.frame, r.frame, (int)app.rendering(), (int)app.editsPending());
                     std::fflush(stdout);
                     sec = (int)el, secShown = 0;
+                }
+                // STRATA_TEST_PLAY_RECACHE=<s>: from then on, every 3 s, one of the changes that used to
+                // re-render every cached frame (#137): zoom out, fps, the range menu, the viewer transform,
+                // wipe on / off. Run with STRATA_DEBUG_AHEAD=1 and count the "store" lines after each ACT.
+                if (const char* rc = std::getenv("STRATA_TEST_PLAY_RECACHE"); rc && *rc) {
+                    static int step = 0;
+                    const double at = std::atof(rc) + 3.0 * step;
+                    if (el >= at && step < 6) {
+                        const char* names[] = {"zoom out", "fps 25", "range input", "viewer transform", "wipe on", "wipe off"};
+                        std::fprintf(stderr, "ACT %s (%zu frames cached)\n", names[step], app.cachedFrames().size());
+                        std::fflush(stderr);
+                        if (step == 0) ui.viewer.zoom *= 0.6f;
+                        else if (step == 1) app.edit([](Comp& c) { c.fps = 25; });
+                        else if (step == 2) app.edit([](Comp& c) { c.project.timelineRange = "input"; });
+                        else if (step == 3) app.edit([](Comp& c) { c.project.viewerView = "Raw"; });
+                        else if (step == 4) app.setViewerParam("Viewer1", "compare", "wipe");
+                        else app.setViewerParam("Viewer1", "compare", "off");
+                        ++step;
+                    }
                 }
                 // STRATA_TEST_PLAY_STRESS=<every s>: while playing, every so often toggle full res, jump to a
                 // frame, change the zoom or switch the viewer between its first two inputs; reports the
@@ -2178,6 +2625,7 @@ int main(int argc, char** argv) {
         drawDialogs(app, ui);
         mark("dialogs");
         tickPlayback(app, ui);
+        tickAudio(app, ui);
         handleHotkeys(app, ui);
         mark("playback and hotkeys");
         ui.hoverPanel = ui.hoverNext;
@@ -2188,6 +2636,12 @@ int main(int argc, char** argv) {
                 glfwPostEmptyEvent();
                 break;
             }
+        if (ui.toggleCinema) {
+            ui.toggleCinema = false;
+            setCinema(win, ui, !ui.cinema);
+            ui.toggleMaximize.clear();
+        }
+        if (!ui.toggleMaximize.empty() && ui.cinema) ui.toggleMaximize.clear();  // (cinema keeps the viewer alone)
         if (!ui.toggleMaximize.empty()) {
             ui.maximized = ui.maximized.empty() ? ui.toggleMaximize : std::string();
             ui.hoverPanel = ui.maximized;  // the mouse is over the maximized panel
@@ -2216,7 +2670,10 @@ int main(int argc, char** argv) {
                 ImGui::CloseCurrentPopup();
             }
             ImGui::SameLine();
-            if (ImGui::Button("Cancel", ImVec2(90, 0))) ImGui::CloseCurrentPopup();
+            if (ImGui::Button("Cancel", ImVec2(90, 0))) {
+                app.restartAfterQuit = false;  // (a Restart from Preferences > Dev mode is called off too)
+                ImGui::CloseCurrentPopup();
+            }
             ImGui::EndPopup();
         }
 
@@ -2367,7 +2824,7 @@ int main(int argc, char** argv) {
                     scanResult = conflicts.empty() ? 0 : 3;
                     break;
                 }
-            } else if (frameCount > 8 && (settled > 4 || forceShot) && !pipeTest && !playTest && !altTest && !vclickTest && !deepHoverTest && !vdragTest && !sc3Test && !stabTest && !flowTest && !markupTest && !vanishTest && !matchTest && !dragTest && !camTest && !swapTest && !exposeTest && !shakeTest && !alignTest && !altDragTest && !messTest && !panelDragTest && !actionsTest && !keysTest && !menuTest && !tmTest && !reTest && !pcTest && !trackTest) {
+            } else if (frameCount > 8 && (settled > 4 || forceShot) && !pipeTest && !playTest && !altTest && !vclickTest && !deepHoverTest && !vdragTest && !sc3Test && !stabTest && !flowTest && !penTest && !markupTest && !vanishTest && !matchTest && !dragTest && !camTest && !swapTest && !exposeTest && !shakeTest && !alignTest && !altDragTest && !messTest && !panelDragTest && !actionsTest && !keysTest && !menuTest && !tmTest && !reTest && !pcTest && !trackTest) {
                 if (std::getenv("STRATA_TEST_OPEN")) std::fprintf(stderr, "OPENTEST viewed '%s'\n", app.viewed.c_str());
                 if (std::getenv("STRATA_TEST_VIEWER")) {
                     const auto& v=ui.viewer;
@@ -2377,7 +2834,7 @@ int main(int argc, char** argv) {
                 std::printf("%s %s (%dx%d)\n", ok ? "wrote" : "failed to write", opt.screenshot.c_str(), fbw, fbh);
                 break;
             }
-            if (frameCount > 2000 && !scanning) {
+            if (frameCount > 2000 && !scanning && !holdTest) {
                 std::fprintf(stderr, "screenshot timed out\n");
                 break;
             }
@@ -2436,13 +2893,15 @@ int main(int argc, char** argv) {
         }
 
         std::string title = "Welder - " + (app.compPath.empty() ? std::string("untitled") : fs::path(app.compPath).filename().string()) +
-                            (app.dirty ? " *" : "");
+                            (app.dirty ? " *" : "") + (app.devLabel.empty() ? "" : "  [dev: " + app.devLabel + "]");
         if (title != lastTitle) {
             glfwSetWindowTitle(win, title.c_str());
             lastTitle = title;
         }
     }
 
+    setCinema(win, ui, false);  // the window as it was before cinema mode, to save
+    if (restoreWindow) saveWindowState(win);
     startupDone();
     ui::ScriptRunner::instance().shutdown(app);  // a script still running is stopped
     ui::ScriptRunner::callbacks().shutdown(app);
@@ -2454,5 +2913,14 @@ int main(int argc, char** argv) {
     tablet::shutdown();
     glfwDestroyWindow(win);
     glfwTerminate();
+    if (app.restartAfterQuit) {  // Preferences > Dev mode > Restart: this program's (possibly new) file, the same comp
+        std::vector<std::string> args{(fs::path(app.exeDir) / fs::path(argv[0]).filename()).string()};
+#ifdef _WIN32
+        if (fs::path(args[0]).extension().empty()) args[0] += ".exe";
+#endif
+        if (!app.compPath.empty()) args.push_back(app.compPath);
+        std::string err;
+        if (!Process::start(args, "", &err)) std::fprintf(stderr, "couldn't start Welder again: %s\n", err.c_str());
+    }
     return scanResult;
 }

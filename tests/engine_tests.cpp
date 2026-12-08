@@ -16,6 +16,7 @@
 
 #include "core/Comp.h"
 #include "core/Reference.h"
+#include "core/Audio.h"
 #include "core/Studio.h"
 #include "core/DiskCache.h"
 #include "core/Expr.h"
@@ -24,6 +25,8 @@
 #include "core/ThreadBudget.h"
 #include "core/NetPath.h"
 #include "core/Update.h"
+#include "core/DevMode.h"
+#include "core/Sha256.h"
 #include "core/Deep.h"
 #include "nodes/DeepNodes.h"
 #include "nodes/Geo.h"
@@ -36,6 +39,7 @@
 #include "io/RasterIO.h"
 #include "nodes/NodeUtils.h"
 #include "nodes/Sample.h"
+#include "nodes/Curves.h"
 #include "nodes/Roto.h"
 #include "nodes/TrackMaskScene.h"
 #include "nodes/MaskCombine.h"
@@ -49,6 +53,9 @@
 #include "core/HalfImage.h"
 #include "nodes/Rife.h"
 #include "nodes/CamExport.h"
+#include "nodes/AbcExport.h"
+#include <Alembic/AbcCoreOgawa/All.h>
+#include <Alembic/AbcGeom/All.h>
 #include "nodes/Geo.h"
 #include "nodes/Scene3D.h"
 #include "nodes/VanishCam.h"
@@ -78,6 +85,14 @@
 #include "ml/ML.h"
 #include "color/Color.h"
 #include "camtrack_synth.h"
+// Windows SDK headers may define these as empty memory-model macros.
+#ifdef near
+#undef near
+#endif
+#ifdef far
+#undef far
+#endif
+
 
 using namespace strata;
 
@@ -485,6 +500,237 @@ int main(int argc, char** argv) {
         setenv("WELDER_NO_UPDATE_CHECK", "0", 1);
         CHECK(!update::disabledByEnv());
         unsetenv("WELDER_NO_UPDATE_CHECK");
+    });
+#endif
+
+    test("dev mode: SHA-256, sources and GitHub's answers", [] {
+        CHECK(Sha256::ofString("") == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
+        CHECK(Sha256::ofString("abc") == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+        CHECK(Sha256::ofString("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq") ==
+              "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1");
+        {
+            Sha256 h;  // fed in pieces across block edges
+            const std::string a(1000, 'a');
+            for (int i = 0; i < 1000; ++i) h.update(a.data(), a.size());
+            CHECK(h.hex() == "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0");
+        }
+        using devmode::parseSource;
+        using devmode::Source;
+        CHECK(parseSource("157").kind == Source::PR && parseSource("157").ref == "157");
+        CHECK(parseSource(" #157 ").ref == "157" && parseSource("PR 157").kind == Source::PR && parseSource("pr#0157").ref == "157");
+        CHECK(parseSource("https://github.com/weldereffects/welder/pull/157/files").ref == "157");
+        CHECK(parseSource("Main").kind == Source::Main && parseSource("main").label() == "main");
+        CHECK(parseSource("acf4067").kind == Source::Commit && parseSource("ACF4067C4C").ref == "acf4067c4c");
+        CHECK(parseSource("https://github.com/weldereffects/welder/commit/acf4067c4c36dac507f3e20b7dea077d3907a53e").label() ==
+              "commit acf4067");
+        CHECK(parseSource("").kind == Source::None && parseSource("pr x").kind == Source::None && parseSource("hello").kind == Source::None);
+        CHECK(parseSource("157").label() == "PR #157");
+
+        devmode::Run run;
+        std::string err;
+        CHECK(devmode::pickRun(R"({"workflow_runs": [
+            {"id": 5, "path": ".github/workflows/secrets.yml", "status": "completed"},
+            {"id": 7, "path": ".github/workflows/build.yml", "status": "completed", "conclusion": "failure", "html_url": "https://github.com/r/7"},
+            {"id": 9, "path": ".github/workflows/build.yml", "status": "completed", "conclusion": "success", "event": "pull_request", "html_url": "https://github.com/r/9"}
+        ]})", run, &err));
+        CHECK(run.id == 9 && run.htmlUrl == "https://github.com/r/9");  // the newest build
+        CHECK(!devmode::pickRun(R"({"workflow_runs": [{"id": 5, "path": ".github/workflows/secrets.yml"}]})", run, &err));
+        CHECK(err.find("hasn't built") != std::string::npos);
+        CHECK(!devmode::pickRun(R"({"message": "Bad credentials"})", run, &err) && err == "Bad credentials");
+        const std::string jobs = R"({"jobs": [{"name": "linux", "status": "completed", "conclusion": "failure"},
+                                             {"name": "windows", "status": "completed", "conclusion": "success"},
+                                             {"name": "macos", "status": "in_progress", "conclusion": null}]})";
+        CHECK(devmode::jobProblem(jobs, "windows").empty());
+        CHECK(devmode::jobProblem(jobs, "linux").find("didn't pass") != std::string::npos);
+        CHECK(devmode::jobProblem(jobs, "macos").find("still running") != std::string::npos);
+        CHECK(devmode::jobProblem(jobs, "solaris").find("no solaris") != std::string::npos);
+        devmode::Artifact art;
+        const std::string arts = R"({"artifacts": [
+            {"id": 1, "name": "linux", "size_in_bytes": 10, "expired": false, "digest": "sha256:AB", "archive_download_url": "https://api.github.com/a/1/zip"},
+            {"id": 2, "name": "windows", "size_in_bytes": 103160318, "expired": false,
+             "digest": "sha256:B6A91F048234B748499B6757AD655AF6B2DE7D0345689418D8C606C53DD43AF5",
+             "archive_download_url": "https://api.github.com/repos/weldereffects/welder/actions/artifacts/2/zip"},
+            {"id": 3, "name": "old", "expired": true, "archive_download_url": "https://api.github.com/a/3/zip"},
+            {"id": 4, "name": "evil", "expired": false, "archive_download_url": "https://example.com/x.zip"}]})";
+        CHECK(devmode::pickArtifact(arts, "windows", art, &err));
+        CHECK(art.id == 2 && art.size == 103160318 && art.digest == "b6a91f048234b748499b6757ad655af6b2de7d0345689418d8c606c53dd43af5");
+        CHECK(devmode::pickArtifact(arts, "linux", art, &err) && art.digest.empty());  // a malformed digest: none
+        CHECK(!devmode::pickArtifact(arts, "old", art, &err) && err.find("expired") != std::string::npos);
+        CHECK(!devmode::pickArtifact(arts, "evil", art, &err));  // only GitHub's own API links
+        CHECK(!devmode::pickArtifact(arts, "macos", art, &err));
+        CHECK(devmode::redirectLocation("HTTP/1.1 302 Found\r\nLocation: https://blob.example/x?sig=1\r\n\r\n") ==
+              "https://blob.example/x?sig=1");
+        CHECK(devmode::redirectLocation("HTTP/2 200\r\nlocation: https://x\r\n\r\n").empty());
+        CHECK(devmode::redirectLocation("HTTP/1.1 401 Unauthorized\r\n\r\n").empty());
+        // a classic token without scopes: say which token is needed
+        const std::string refusal = devmode::downloadRefusal("You must have the actions scope to download artifacts.", true);
+        CHECK(refusal.find("Actions: Read-only") != std::string::npos && refusal.find("repo scope") != std::string::npos);
+        CHECK(devmode::downloadRefusal("Not Found", false).find("Not Found") != std::string::npos);
+        CHECK(std::string(devmode::kNewTokenPage).find("actions=read") != std::string::npos);
+    });
+
+    test("dev mode: swapping files in, stacking dev builds, reverting", [] {
+        namespace fs = std::filesystem;
+        const fs::path base = fs::temp_directory_path() / "welder_tests" / "devmode";
+        fs::remove_all(base);
+        const fs::path root = base / "welder-0.2.8-win64", nb1 = base / "b1", nb2 = base / "b2";
+        auto put = [](const fs::path& f, const std::string& text) {
+            fs::create_directories(f.parent_path());
+            std::ofstream(f, std::ios::binary) << text;
+        };
+        auto get = [](const fs::path& f) {
+            std::ifstream in(f, std::ios::binary);
+            return std::string(std::istreambuf_iterator<char>(in), {});
+        };
+        put(root / "bin/welder_ui", "ui 0.2.8");
+        put(root / "bin/ml/strata_ml_worker.py", "worker");
+        put(root / "bin/ml/strata_ml/models.py", "models old");
+        put(root / "bin/ml/requirements.txt", "torch");
+        put(root / "models/sam/PUT_FILES_HERE.txt", "the user's notes");
+        put(root / "README.md", "readme");
+        CHECK(devmode::installRoot((root / "bin").string()) == root.string());
+        CHECK(devmode::installRoot((root / "tools").string()).empty());
+        CHECK(devmode::installRoot("").empty());
+        // build 1: only the AI worker changes (PR 157)
+        put(nb1 / "bin/welder_ui", "ui 0.2.8");
+        put(nb1 / "bin/ml/strata_ml_worker.py", "worker");
+        put(nb1 / "bin/ml/strata_ml/models.py", "models fixed");
+        put(nb1 / "bin/ml/strata_ml/__pycache__/models.cpython-311.pyc", "x");
+        put(nb1 / "bin/ml/requirements.txt", "torch");
+        put(nb1 / "models/sam/PUT_FILES_HERE.txt", "the default notes");
+        put(nb1 / "models/new/PUT_FILES_HERE.txt", "a new model folder");
+        put(nb1 / "README.md", "readme");
+        put(nb1 / ".dev/state.json", "{}");
+        auto ch = devmode::diffTrees(nb1.string(), root.string());
+        CHECK(ch.size() == 2);
+        if (ch.size() == 2) {
+            CHECK(ch[0].path == "bin/ml/strata_ml/models.py" && !ch[0].added);
+            CHECK(ch[1].path == "models/new/PUT_FILES_HERE.txt" && ch[1].added);  // models/: only added to
+        }
+        devmode::Installed info;
+        info.source = "PR #157";
+        info.sha = "acf4067c4c36dac507f3e20b7dea077d3907a53e";
+        info.baseVersion = "0.2.8";
+        std::string err;
+        CHECK(devmode::apply(root.string(), nb1.string(), ch, info, &err));
+        CHECK(err.empty());
+        CHECK(get(root / "bin/ml/strata_ml/models.py") == "models fixed");
+        CHECK(get(root / ".dev/backup/bin/ml/strata_ml/models.py") == "models old");
+        auto in = devmode::loadInstalled(root.string());
+        CHECK(in.active() && in.label() == "PR #157 @ acf4067" && in.baseVersion == "0.2.8");
+        CHECK(!in.needsRestart && !in.requirementsChanged);  // the AI worker only: no restart
+        CHECK(in.files.size() == 2);
+        // build 2 on top: the program and the requirements change too, models.py again
+        fs::copy(root, nb2, fs::copy_options::recursive);
+        fs::remove_all(nb2 / ".dev");
+        put(nb2 / "bin/welder_ui", "ui 0.2.9-dev");
+        put(nb2 / "bin/ml/strata_ml/models.py", "models fixed twice");
+        put(nb2 / "bin/ml/requirements.txt", "torch\nnumpy");
+        put(nb2 / "bin/new.dll", "new");
+        ch = devmode::diffTrees(nb2.string(), root.string());
+        CHECK(ch.size() == 4);
+        info.source = "main";
+        info.sha = "1111111111111111111111111111111111111111";
+        info.baseVersion = "0.2.9";  // the release underneath stays 0.2.8
+        CHECK(devmode::apply(root.string(), nb2.string(), ch, info, &err));
+        in = devmode::loadInstalled(root.string());
+        CHECK(in.baseVersion == "0.2.8" && in.source == "main");
+        CHECK(in.needsRestart && in.requirementsChanged);
+        CHECK(in.files.size() == 5);
+        CHECK(get(root / "bin/welder_ui") == "ui 0.2.9-dev");
+        CHECK(get(root / ".dev/backup/bin/ml/strata_ml/models.py") == "models old");  // the release's copy, kept once
+        const std::string bat = devmode::revertScript(in);
+        CHECK(bat.find("move /y \".dev\\backup\\bin\\welder_ui\" \"bin\\welder_ui\"") != std::string::npos);
+        CHECK(bat.find("del /f /q \"bin\\new.dll\"") != std::string::npos);
+        CHECK(bat.find("move /y \".dev\\backup\\bin\\new.dll\"") == std::string::npos);  // new: nothing to put back
+        // revert: the release exactly as it was
+        CHECK(devmode::revert(root.string(), &err));
+        CHECK(err.empty());
+        CHECK(get(root / "bin/welder_ui") == "ui 0.2.8");
+        CHECK(get(root / "bin/ml/strata_ml/models.py") == "models old");
+        CHECK(get(root / "bin/ml/requirements.txt") == "torch");
+        CHECK(get(root / "models/sam/PUT_FILES_HERE.txt") == "the user's notes");
+        CHECK(!fs::exists(root / "bin/new.dll") && !fs::exists(root / "models/new"  "/PUT_FILES_HERE.txt"));
+        CHECK(!fs::exists(root / ".dev"));
+        CHECK(!devmode::loadInstalled(root.string()).active());
+        // a record that tries to leave the install is ignored
+        put(root / ".dev/state.json", R"({"sha": "x", "files": [{"path": "../outside.txt"}, {"path": "/etc/passwd"}]})");
+        CHECK(devmode::loadInstalled(root.string()).files.empty());
+        fs::remove_all(root / ".dev");
+    });
+#ifndef _WIN32
+    test("dev mode: the fetcher finds, checks, unpacks and compares a build (offline)", [] {
+        namespace fs = std::filesystem;
+        const std::string py = Process::findInPath("python3"), tar = Process::findInPath("tar");
+        if (py.empty() || tar.empty() || devmode::artifactName() != "linux") {
+            std::printf("  (no python3 / tar: skipped)\n");
+            return;
+        }
+        const fs::path base = fs::temp_directory_path() / "welder_tests" / "devfetch";
+        fs::remove_all(base);
+        const fs::path root = base / "install", off = base / "github", pk = base / "pkg";
+        auto put = [](const fs::path& f, const std::string& text) {
+            fs::create_directories(f.parent_path());
+            std::ofstream(f, std::ios::binary) << text;
+        };
+        put(root / "bin/welder_ui", "ui");
+        put(root / "bin/ml/strata_ml/models.py", "old");
+        put(pk / "welder-0.2.8-linux-x86_64/bin/welder_ui", "ui");
+        put(pk / "welder-0.2.8-linux-x86_64/bin/ml/strata_ml/models.py", "new");
+        fs::create_directories(off);
+        auto sh = [](const std::vector<std::string>& args) {
+            std::string e;
+            auto p = Process::start(args, "", &e);
+            if (!p) return -1;
+            while (p->running()) std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            return p->exitCode();
+        };
+        CHECK(sh({tar, "-czf", (off / "welder-0.2.8-linux-x86_64.tar.gz").string(), "-C", pk.string(), "welder-0.2.8-linux-x86_64"}) == 0);
+        CHECK(sh({tar, "-czf", (off / "welder-0.2.8-linux-x86_64-tests.tar.gz").string(), "-C", pk.string(), "welder-0.2.8-linux-x86_64"}) == 0);
+        CHECK(sh({py, "-c", "import zipfile,sys; z=zipfile.ZipFile(sys.argv[1],'w'); [z.write(f, f.split('/')[-1]) for f in sys.argv[2:]]",
+                  (off / "artifact.zip").string(), (off / "welder-0.2.8-linux-x86_64-tests.tar.gz").string(),
+                  (off / "welder-0.2.8-linux-x86_64.tar.gz").string()}) == 0);
+        const std::string digest = Sha256::ofFile((off / "artifact.zip").string());
+        const std::string sha(40, 'a');
+        put(off / "pulls_157.json", R"({"title": "Fix LTX download", "head": {"sha": ")" + sha + R"(", "repo": {"full_name": ")" + devmode::kRepo + R"("}}})");
+        put(off / "pulls_158.json", R"({"title": "x", "head": {"sha": ")" + sha + R"(", "repo": {"full_name": "someone/welder"}}})");
+        put(off / ("actions_runs_head_sha_" + sha + "_per_page_30.json"),
+            R"({"workflow_runs": [{"id": 42, "path": ".github/workflows/build.yml", "status": "completed", "html_url": "https://github.com/r/42"}]})");
+        put(off / "actions_runs_42_jobs_per_page_50.json", R"({"jobs": [{"name": "linux", "status": "completed", "conclusion": "success"}]})");
+        put(off / "actions_runs_42_artifacts_per_page_50.json",
+            R"({"artifacts": [{"id": 1, "name": "linux", "size_in_bytes": 1, "digest": "sha256:)" + digest +
+                R"(", "archive_download_url": "https://api.github.com/x/zip"}]})");
+        devmode::Fetcher::setOfflineDir(off.string());
+        auto wait = [](devmode::Fetcher& f) {
+            for (int i = 0; i < 400 && f.state() == devmode::Fetcher::State::Busy; ++i)
+                std::this_thread::sleep_for(std::chrono::milliseconds(25));
+            return f.state();
+        };
+        devmode::Fetcher f;
+        f.start(devmode::parseSource("157"), root.string(), "0.2.8");
+        CHECK(wait(f) == devmode::Fetcher::State::Ready);
+        if (f.state() != devmode::Fetcher::State::Ready) std::printf("  fetcher: %s\n", f.error().c_str());
+        auto ch = f.changes();
+        CHECK(ch.size() == 1 && ch[0].path == "bin/ml/strata_ml/models.py");
+        auto info = f.info();
+        CHECK(info.title == "Fix LTX download" && info.sha == sha && info.runUrl == "https://github.com/r/42");
+        CHECK(info.source == "PR #157" && !info.needsRestart);
+        std::string err;
+        CHECK(devmode::apply(root.string(), f.newRoot(), ch, info, &err));
+        CHECK(devmode::revert(root.string(), &err));
+        f.reset();
+        f.start(devmode::parseSource("158"), root.string(), "0.2.8");  // a fork's PR
+        CHECK(wait(f) == devmode::Fetcher::State::Failed && f.error().find("someone/welder") != std::string::npos);
+        f.reset();
+        // a download that doesn't match GitHub's digest is refused
+        put(off / "actions_runs_42_artifacts_per_page_50.json",
+            R"({"artifacts": [{"id": 1, "name": "linux", "digest": "sha256:)" + std::string(64, '0') +
+                R"(", "archive_download_url": "https://api.github.com/x/zip"}]})");
+        f.start(devmode::parseSource("157"), root.string(), "0.2.8");
+        CHECK(wait(f) == devmode::Fetcher::State::Failed && f.error().find("SHA-256") != std::string::npos);
+        devmode::Fetcher::setOfflineDir("");
+        devmode::cleanup(root.string());
+        CHECK(!fs::exists(root / ".dev"));
     });
 #endif
 
@@ -996,6 +1242,305 @@ int main(int argc, char** argv) {
         try { writeImage((std::filesystem::temp_directory_path() / "nope.psd").string(), im, r.format); } catch (const RenderError&) { threw = true; }
         CHECK(threw);
         std::filesystem::remove(path);
+    });
+    test("Qualifier and CurveKeyer select by hue, saturation and luma", [] {
+        auto c = comp(json::array({
+            {{"name", "Gr"}, {"type", "Constant"}, {"params", {{"color", {0.1, 0.8, 0.1, 1}}}}},
+            {{"name", "Rd"}, {"type", "Constant"}, {"params", {{"color", {0.8, 0.1, 0.1, 1}}}}},
+            {{"name", "Gy"}, {"type", "Constant"}, {"params", {{"color", {0.5, 0.5, 0.5, 1}}}}},
+            {{"name", "QG"}, {"type", "Qualifier"}, {"inputs", {"Gr"}}},
+            {{"name", "QR"}, {"type", "Qualifier"}, {"inputs", {"Rd"}}},
+            {{"name", "QY"}, {"type", "Qualifier"}, {"inputs", {"Gy"}}},
+            {{"name", "QI"}, {"type", "Qualifier"}, {"inputs", {"Gr"}}, {"params", {{"invert", true}, {"output", "matte"}}}},
+            {{"name", "QL"}, {"type", "Qualifier"}, {"inputs", {"Gr"}}, {"params", {{"use_hue", false}, {"use_sat", false}, {"luma_range", {0.8, 1}}, {"luma_soft", 0}}}},
+            {{"name", "KG"}, {"type", "CurveKeyer"}, {"inputs", {"Gr"}}},
+            {{"name", "KR"}, {"type", "CurveKeyer"}, {"inputs", {"Rd"}}},
+        }));
+        CHECK_NEAR(px(render(*c, "QG"), 5, 5, "A"), 1.0, 1e-4);   // green, saturated: in
+        CHECK_NEAR(px(render(*c, "QR"), 5, 5, "A"), 0.0, 1e-4);   // red: out of the hue window
+        CHECK_NEAR(px(render(*c, "QY"), 5, 5, "A"), 0.0, 1e-4);   // grey: no hue
+        auto qi = render(*c, "QI");
+        CHECK_NEAR(px(qi, 5, 5, "A"), 0.0, 1e-4);
+        CHECK_NEAR(px(qi, 5, 5, "G"), 0.0, 1e-4);                 // matte view: grey = the matte
+        CHECK_NEAR(px(render(*c, "QL"), 5, 5, "A"), 0.0, 1e-4);   // luma 0.6: under the 0.8 range
+        CHECK_NEAR(px(render(*c, "KG"), 5, 5, "A"), 1.0, 1e-3);   // the default curve selects green
+        CHECK_NEAR(px(render(*c, "KR"), 5, 5, "A"), 0.0, 1e-3);
+    });
+    test("ChannelOps: copy from A, swap, fill, multiply, remove", [] {
+        auto c = comp(json::array({
+            {{"name", "B"}, {"type", "Constant"}, {"params", {{"color", {0.2, 0.4, 0.6, 1}}}}},
+            {{"name", "A"}, {"type", "Constant"}, {"params", {{"color", {0, 0, 0, 0.25}}}}},
+            {{"name", "O"}, {"type", "ChannelOps"}, {"inputs", {"B", "A"}},
+             {"params", {{"op1", "copy"}, {"from1", "A:A"}, {"to1", "alpha"},
+                         {"op2", "swap"}, {"from2", "r"}, {"to2", "b"},
+                         {"op3", "fill"}, {"to3", "mask.A"}, {"amount3", 0.75},
+                         {"op4", "multiply"}, {"from4", "mask.A"}, {"to4", "G"},
+                         {"op5", "copy"}, {"from5", "G"}, {"to5", "extra.X"}, {"amount5", 0.5},
+                         {"op6", "remove"}, {"from6", "mask"}}}},
+        }));
+        auto img = render(*c, "O");
+        CHECK_NEAR(px(img, 5, 5, "A"), 0.25, 1e-6);
+        CHECK_NEAR(px(img, 5, 5, "R"), 0.6, 1e-6);
+        CHECK_NEAR(px(img, 5, 5, "B"), 0.2, 1e-6);
+        CHECK_NEAR(px(img, 5, 5, "G"), 0.3, 1e-6);
+        CHECK_NEAR(px(img, 5, 5, "extra.X"), 0.15, 1e-6);
+        CHECK(img->ch("mask.A") < 0);
+    });
+
+    test("Reformat to input: the ref input's format", [] {
+        auto c = comp(json::array({
+            {{"name", "C"}, {"type", "Constant"}, {"params", {{"color", {1, 1, 1, 1}}}}},
+            {{"name", "Ref"}, {"type", "Constant"}, {"params", {{"color", {0, 0, 0, 1}}, {"format", {320, 180}}}}},
+            {{"name", "R"}, {"type", "Reformat"}, {"inputs", {"C", "Ref"}}, {"params", {{"type", "to input"}}}},
+        }));
+        Engine e;
+        Format f = c->find("R")->format(e, 1);
+        CHECK(f.width == 320 && f.height == 180);
+    });
+    test("curves: loop / ping-pong repeat counts, then hold", [] {
+        json cv = {{"keys", json::array({json::array({0, 0}), json::array({10, 1})})}, {"interp", "linear"}, {"post", "loop"}, {"post_count", 2}};
+        CHECK_NEAR(params::evalCurve(cv, 15), 0.5, 1e-9);   // first repeat
+        CHECK_NEAR(params::evalCurve(cv, 25), 0.5, 1e-9);   // second
+        CHECK_NEAR(params::evalCurve(cv, 40), 1.0, 1e-6);   // after: holds where the last repeat ended
+        cv["post"] = "pingpong";
+        CHECK_NEAR(params::evalCurve(cv, 15), 0.5, 1e-9);
+        CHECK_NEAR(params::evalCurve(cv, 40), 1.0, 1e-6);   // two repeats: back, then forth again
+        cv["pre"] = "loop";
+        cv["pre_count"] = 1;
+        CHECK_NEAR(params::evalCurve(cv, -5), 0.5, 1e-9);
+        CHECK_NEAR(params::evalCurve(cv, -30), 0.0, 1e-9);
+        cv.erase("post_count");
+        CHECK_NEAR(params::evalCurve(cv, 95), 0.5, 1e-9);   // no count: forever
+    });
+    test("context variables expand in paths", [] {
+        auto c = comp(json::array({{{"name", "C"}, {"type", "Constant"}}}));
+        c->project.vars["shot"] = "sh010";
+        c->scriptPath = "/tmp/sh010_comp_v007.weld";
+        CHECK(c->expandVars("/x/${shot}/${comp}_v${version}.exr") == "/x/sh010/sh010_comp_v007_v007.exr");
+        CHECK(c->expandVars("${nope}/a") == "${nope}/a");
+        CHECK(c->resolvePath("/r/${shot}.exr") == "/r/sh010.exr");
+    });
+    test("camera solve: linked tracks, custom tracks after the solve, guides for orientation and focal", [] {
+        using namespace strata;
+        using cam3d::V3;
+        const int F = 30, W = 1920, H = 1080;
+        auto tracks = synth::syntheticTracks(F, W, H, 0.3, 0.0);
+        // a feature that leaves and comes back: two tracks, linked for the solve
+        const V3 Xl(1.5, 2.5, -9);
+        auto trackOf = [&](const V3& X, int id, int a, int b) {
+            camtrack::Track t;
+            t.id = id;
+            t.first = a;
+            for (int f = a; f <= b; ++f) {
+                double u, v;
+                synth::truthCamera(f, F).project(X, W, H, u, v);
+                t.xy.push_back((float)u);
+                t.xy.push_back((float)v);
+            }
+            return t;
+        };
+        tracks.push_back(trackOf(Xl, 800001, 1, 6));
+        tracks.push_back(trackOf(Xl, 800002, 22, 30));
+        camsolve::Options o;
+        o.links = {{800001, 800002}};
+        auto s = camsolve::solve(tracks, W, H, o);
+        CHECK(s.ok);
+        if (!s.ok) return;
+        auto e = synth::compare(s, F);
+        const camsolve::Point *p1 = nullptr, *p2 = nullptr;
+        for (auto& p : s.points) {
+            if (p.track == 800001) p1 = &p;
+            if (p.track == 800002) p2 = &p;
+        }
+        CHECK(p1 && p2);  // (6 frames apart from each other: too short alone, solved as one)
+        if (p1 && p2) {
+            CHECK(cam3d::norm(p1->X - p2->X) < 1e-9);
+            CHECK(cam3d::norm(e.toTruth(p1->X) - Xl) < 0.1);
+        }
+        // custom tracks after the solve: placed from the solved cameras, linked runs together
+        const V3 Xc(-2, 1, -7);
+        std::vector<camtrack::Track> custom = {trackOf(Xc, 900001, 2, 9), trackOf(Xc, 900002, 18, 27), trackOf(V3(3, 4, -11), 900003, 5, 25)};
+        const size_t before = s.points.size();
+        CHECK(camsolve::addPoints(s, custom, {{900001, 900002}}) == 3);
+        CHECK(s.points.size() == before + 3);
+        CHECK(camsolve::addPoints(s, custom, {{900001, 900002}}) == 0);  // (they have points now)
+        for (auto& p : s.points)
+            if (p.track == 900001 || p.track == 900002) {
+                CHECK(cam3d::norm(e.toTruth(p.X) - Xc) < 0.1);
+                CHECK(p.error < 0.5);
+            }
+        // guides: lines along the true X and Y axes on two frames turn the solve to the true axes
+        auto guide = [&](int f, int axis, V3 a, V3 b) {
+            double x0, y0, x1, y1;
+            auto c = synth::truthCamera(f, F);
+            c.project(a, W, H, x0, y0);
+            c.project(b, W, H, x1, y1);
+            return camsolve::Guide{f, axis, x0, y0, x1, y1};
+        };
+        std::vector<camsolve::Guide> g = {guide(5, 1, V3(2, 0, -8), V3(2, 3, -8)), guide(25, 1, V3(-3, 0, -10), V3(-3, 3, -10)),
+                                          guide(5, 0, V3(-2, 1, -10), V3(2, 1, -10)), guide(25, 0, V3(-2, 0, -6), V3(2, 0, -6))};
+        V3 dy;
+        CHECK(camsolve::guideAxis(s, g, 1, dy));
+        CHECK(cam3d::dot(e.R * dy, V3(0, 1, 0)) > 0.999);  // (and pointing up, the way the lines were drawn)
+        cam3d::M3 R;
+        CHECK(camsolve::orientFromGuides(s, g, R));
+        const cam3d::M3 D = R * e.R.transposed();  // the identity when R turns the solve onto the true axes
+        double off = 0;
+        for (int i = 0; i < 3; ++i)
+            for (int j = 0; j < 3; ++j) off = std::max(off, std::fabs(D.m[i][j] - (i == j ? 1.0 : 0.0)));
+        CHECK(off < 0.01);
+        CHECK(!camsolve::guideAxis(s, {g[0]}, 1, dy));  // one line isn't enough
+        // focal from vanishing points: two X lines and two Z lines on one frame
+        std::vector<camsolve::Guide> vg = {guide(12, 0, V3(-3, 0, -6), V3(3, 0, -6)), guide(12, 0, V3(-3, 4, -12), V3(3, 4, -12)),
+                                           guide(12, 2, V3(-4, 0, -14), V3(-4, 0, -4)), guide(12, 2, V3(4, 3, -14), V3(4, 3, -4))};
+        const double gf = camsolve::focalFromGuides(vg, W, H, 24.576);
+        std::printf("    guides: focal %.2f mm (35), orientation off by %.4f\n", gf, off);
+        CHECK_NEAR(gf, 35, 0.35);
+        CHECK(camsolve::focalFromGuides({vg[0], vg[2]}, W, H, 24.576) == 0);  // one line per axis: none
+        // guides and links round-trip
+        CHECK(camsolve::guidesFromJson(camsolve::guidesToJson(vg)).size() == 4);
+        CHECK(camsolve::linksFromJson(json::array({json::array({1, 2}), json::array({3})})).size() == 1);
+    });
+    test("Tracker: the input placed on the track (placement gizmo)", [] {
+        json t1 = track::newTrack(json::array(), 1, 100, 100), t2 = track::newTrack(json::array({t1}), 1, 200, 100);
+        for (int f = 2; f <= 5; ++f) {
+            track::Key a, b;
+            a.frame = b.frame = f;
+            a.x = 100 + 10 * (f - 1), a.y = 100;
+            b.x = 200 + 10 * (f - 1), b.y = 100;
+            track::setKey(t1, a);
+            track::setKey(t2, b);
+        }
+        // the 200x100 input's corners onto a 50x50 square at (20, 30) on the reference frame
+        json place = {{"from", {0, 0, 200, 0, 200, 100, 0, 100}}, {"to", {20, 30, 70, 30, 70, 80, 20, 80}}};
+        json p = {{"tracks", {t1, t2}}, {"reference_frame", 1}, {"transform", "match-move"}, {"place", place}};
+        double x, y;
+        track::placementMatrix(p).apply(200, 100, x, y);
+        CHECK_NEAR(x, 70, 1e-6);
+        CHECK_NEAR(y, 80, 1e-6);
+        p["transform"] = "stabilize";  // (only match-moves are placed)
+        track::placementMatrix(p).apply(200, 100, x, y);
+        CHECK_NEAR(x, 200, 1e-9);
+        p["transform"] = "match-move";
+        auto c = comp(json::array({{{"name", "C"}, {"type", "Constant"}, {"params", {{"color", {1, 0, 0, 1}}}}},
+                                   {{"name", "T"}, {"type", "Tracker"}, {"inputs", {"C"}}, {"params", p}}}),
+                      200, 100);
+        auto im = render(*c, "T", 3);  // the track moved 20 px right by frame 3
+        CHECK_NEAR(px(im, 65, 55, "R"), 1, 1e-3);   // inside the placed square, carried along
+        CHECK_NEAR(px(im, 30, 55, "R"), 0, 1e-3);   // where it was on the reference frame, left behind
+        CHECK_NEAR(px(im, 150, 55, "A"), 0, 1e-3);  // the rest of the input isn't there
+    });
+    test("audio: a WAV decodes, its peaks and the mix line up with time, tracks save", [] {
+        auto dir = std::filesystem::temp_directory_path() / "welder_tests" / "audio";
+        std::filesystem::create_directories(dir);
+        const auto wav = dir / "tone.wav";
+        {  // 1 s of 16-bit mono at 8 kHz: silent for the first half, then a square wave at half scale
+            const int rate = 8000, n = rate;
+            std::ofstream o(wav, std::ios::binary);
+            auto u32 = [&](uint32_t v) { o.write((const char*)&v, 4); };
+            auto u16 = [&](uint16_t v) { o.write((const char*)&v, 2); };
+            o.write("RIFF", 4); u32(36 + n * 2); o.write("WAVEfmt ", 8); u32(16); u16(1); u16(1); u32(rate); u32(rate * 2); u16(2); u16(16);
+            o.write("data", 4); u32(n * 2);
+            for (int i = 0; i < n; ++i) u16((uint16_t)(int16_t)(i < n / 2 ? 0 : ((i / 20) % 2 ? 16384 : -16384)));
+        }
+        std::string err;
+        auto clip = audio::load(wav, &err);
+        CHECK(clip != nullptr);
+        if (!clip) { std::printf("  %s\n", err.c_str()); return; }
+        CHECK(clip->rate == 8000 && clip->channels == 1 && clip->frames() == 8000);
+        CHECK_NEAR(clip->seconds(), 1.0, 1e-9);
+        CHECK(audio::peak(*clip, 0.0, 0.45) < 1e-4);
+        CHECK_NEAR(audio::peak(*clip, 0.6, 0.7), 0.5, 1e-3);
+        // the mix: silent before the clip starts and in its quiet half, the tone (both channels) after
+        std::vector<audio::Player::Source> src{{clip, 2.0, 1.0f}};
+        std::vector<float> out(2 * 64);
+        audio::Player::mix(src, 1.0, 48000, out.data(), 64);
+        CHECK(*std::max_element(out.begin(), out.end()) == 0.0f);
+        audio::Player::mix(src, 2.8, 48000, out.data(), 64);
+        float m = 0;
+        for (float v : out) m = std::max(m, std::fabs(v));
+        CHECK_NEAR(m, 0.5, 1e-3);
+        CHECK(out[0] == out[1]);  // mono plays on both sides
+        // tracks save and load with the comp
+        auto c = comp(json::array({{{"name", "C"}, {"type", "Constant"}}}));
+        Comp::Project::AudioTrack t;
+        t.path = wav.string();
+        t.start = 12;
+        t.gainDb = -6;
+        c->project.audio.push_back(t);
+        auto c2 = Comp::fromJson(c->toJson(), dir);
+        CHECK(c2->project.audio.size() == 1);
+        if (!c2->project.audio.empty()) {
+            CHECK(c2->project.audio[0].path == wav.string());
+            CHECK(c2->project.audio[0].start == 12);
+            CHECK(c2->project.audio[0].gainDb == -6);
+            CHECK(!c2->project.audio[0].mute);
+        }
+        // A PFX movie soundtrack can coexist with timeline tracks.
+        c->project.audioFile = "dialogue.wav";
+        c->project.audioStart = 101;
+        c->project.audioGainDb = -3;
+        auto both = Comp::fromJson(c->toJson(), dir);
+        CHECK(both->project.audio.size() == 1 && both->project.audio.front().path == wav.string());
+        CHECK(both->project.audioFile == "dialogue.wav");
+        CHECK(both->project.audioStart == 101 && both->project.audioGainDb == -3);
+        CHECK(audio::isAudioFile("a/B.WAV") && audio::isAudioFile("x.mp3") && !audio::isAudioFile("x.exr"));
+        std::filesystem::remove_all(dir);
+    });
+    test("edit mode: the shot cut between the shots before and after it", [] {
+        auto dir = std::filesystem::temp_directory_path() / "welder_tests" / "editcut";
+        std::filesystem::create_directories(dir);
+        auto shotFiles = [&](const std::string& stem, int a, int b, std::vector<double> col) {
+            auto src = comp(json::array({{{"name", "K"}, {"type", "Constant"}, {"params", {{"color", col}}}}}));
+            ImagePtr im = render(*src, "K");
+            for (int f = a; f <= b; ++f) {
+                char nm[64];
+                std::snprintf(nm, sizeof nm, "%s.%04d.exr", stem.c_str(), f);
+                writeImage((dir / nm).string(), *im, src->format);
+            }
+            return (dir / (stem + ".####.exr")).string();
+        };
+        const std::string before = shotFiles("before", 1, 30, {1, 0, 0, 1}), after = shotFiles("after", 101, 130, {0, 0, 1, 1});
+        auto c = comp(json::array({{{"name", "C"}, {"type", "Constant"}, {"params", {{"color", {0, 1, 0, 1}}}}}}));
+        c->project.editBefore = {before};
+        c->project.editAfter = {after};
+        c->project.editHandles = 10;
+        const std::string cut = buildEditCut(*c, "C", 5, 24, 0, 0, "EditCut1");
+        CHECK(cut == "EditCut1");
+        auto r = nodeFrameRange(c->find(cut));
+        CHECK(r && r->first == 1 && r->second == 40);  // 10 before + 20 of the shot + 10 after
+        CHECK_NEAR(px(render(*c, cut, 3), 2, 2, "R"), 1, 1e-4);   // the end of the shot before
+        CHECK_NEAR(px(render(*c, cut, 15), 2, 2, "G"), 1, 1e-4);  // this shot
+        CHECK_NEAR(px(render(*c, cut, 35), 2, 2, "B"), 1, 1e-4);  // the start of the shot after
+        // the cut's nodes are marked, and go again
+        size_t marked = 0;
+        for (auto& n : c->nodes) marked += n->ui.value("edit_mode", false) ? 1 : 0;
+        CHECK(marked == 6);  // 2 Reads, 2 trims, the shot's range, the AppendClip
+        removeEditCut(*c);
+        CHECK(c->nodes.size() == 1 && c->find("C"));
+        // edit settings save with the comp
+        auto c2 = Comp::fromJson(c->toJson(), dir);
+        CHECK(c2->project.editBefore.size() == 1 && c2->project.editAfter.size() == 1 && c2->project.editHandles == 10);
+        std::filesystem::remove_all(dir);
+    });
+    test("Write: also write a second file from the same render", [] {
+        auto dir = std::filesystem::temp_directory_path() / "welder_tests" / "also_write";
+        std::filesystem::create_directories(dir);
+        const std::string a = (dir / "a.####.exr").string(), b = (dir / "b.####.png").string();
+        auto c = comp(json::array({
+            {{"name", "C"}, {"type", "Constant"}, {"params", {{"color", {0.5, 0.25, 0.125, 1}}}}},
+            {{"name", "W"}, {"type", "Write"}, {"inputs", {"C"}}, {"params", {{"file", a}, {"also_write", b}}}},
+        }));
+        Engine e;
+        c->find("W")->execute(e, 3);
+        ExrFile ea = readImage((dir / "a.0003.exr").string());
+        ExrFile eb = readImage((dir / "b.0003.png").string());
+        CHECK(ea.image && eb.image);
+        if (ea.image && eb.image) {
+            CHECK_NEAR(px(ea.image, 5, 5, "R"), 0.5, 1e-3);
+            CHECK_NEAR(px(eb.image, 5, 5, "R"), 0.5, 0.01);  // (8-bit, sRGB encoded and read back to linear)
+        }
+        std::filesystem::remove_all(dir);
     });
     test("merge over (premultiplied)", [] {
         auto c = comp(json::array({
@@ -1537,6 +2082,68 @@ int main(int argc, char** argv) {
         CHECK(aimg->ch("A") >= 0 && std::fabs(px(aimg, 1, 1, "A") - 1) < 1e-6);
     });
 
+    test("Mask channel auto: alpha, else luminance, else red; an explicit channel as set; GPU luma = CPU", [] {
+        // the fallback, by which channels the mask image has
+        auto rc = [](const ChannelSet& cs, const std::string& set) { return resolveMaskChannel(cs, set); };
+        CHECK(rc({"R", "G", "B", "A"}, "auto").name == "A");
+        CHECK(rc({"R", "G", "B"}, "auto").luma);
+        CHECK(rc({"R", "G", "B", "Y"}, "auto").name == "Y");  // a luminance channel it has
+        CHECK(rc({"R", "G"}, "auto").name == "R");
+        CHECK(rc({"R"}, "").name == "R");                      // unset reads as auto
+        CHECK(rc({"depth.Z"}, "auto").name == "depth.Z");      // nothing else: its first channel
+        CHECK(rc({}, "auto").ch == -1);
+        CHECK(rc({"R", "G", "B"}, "A").ch == -1);              // explicit: as set, even when missing
+        CHECK(rc({"R", "G", "B", "A"}, "rgba.red").name == "R");
+        CHECK(rc({"R", "G", "B", "A"}, "luminance").luma);
+        // end to end: a Grade (gain 2) masked by RGBA, RGB-only and R-only images
+        auto c = comp(json::array({
+            {{"name", "P"}, {"type", "Constant"}, {"params", {{"color", {0.4, 0.4, 0.4, 1}}}}},
+            {{"name", "K"}, {"type", "Constant"}, {"params", {{"color", {0.25, 0.5, 0.75, 0.5}}}}},
+            {{"name", "Krgb"}, {"type", "Remove"}, {"inputs", {"K"}}, {"params", {{"channels", "alpha"}}}},
+            {{"name", "Kr"}, {"type", "Remove"}, {"inputs", {"K"}}, {"params", {{"operation", "keep"}, {"channels", "R"}}}},
+            {{"name", "GA"}, {"type", "Grade"}, {"inputs", {"P", "K"}}, {"params", {{"gain", 2}}}},
+            {{"name", "GL"}, {"type", "Grade"}, {"inputs", {"P", "Krgb"}}, {"params", {{"gain", 2}}}},
+            {{"name", "GR"}, {"type", "Grade"}, {"inputs", {"P", "Kr"}}, {"params", {{"gain", 2}}}},
+            {{"name", "GxA"}, {"type", "Grade"}, {"inputs", {"P", "Krgb"}}, {"params", {{"gain", 2}, {"mask_channel", "A"}}}},
+            {{"name", "GxL"}, {"type", "Grade"}, {"inputs", {"P", "K"}}, {"params", {{"gain", 2}, {"mask_channel", "luminance"}}}},
+            {{"name", "MkL"}, {"type", "KeyMix"}, {"inputs", {"P", "K", "Krgb"}}},
+        }));
+        const double luma = 0.2126 * 0.25 + 0.7152 * 0.5 + 0.0722 * 0.75;
+        auto at = [&](const char* n) { return px(render(*c, n), 3, 3, "R"); };
+        CHECK_NEAR(at("GA"), 0.4 + 0.4 * 0.5, 1e-5);
+        CHECK_NEAR(at("GL"), 0.4 + 0.4 * luma, 1e-5);
+        CHECK_NEAR(at("GR"), 0.4 + 0.4 * 0.25, 1e-5);
+        CHECK_NEAR(at("GxA"), 0.4, 1e-6);  // no alpha, A asked for: no effect, as before
+        CHECK_NEAR(at("GxL"), 0.4 + 0.4 * luma, 1e-5);
+        CHECK_NEAR(at("MkL"), 0.4 + (0.25 - 0.4) * luma, 1e-5);
+        // .nk: auto writes no mask channel (Nuke's default, alpha); an explicit one as before
+        json nodes = json::parse(R"([{"name": "M", "type": "Radial"}, {"name": "Pl", "type": "Constant"},
+            {"name": "G1", "type": "Grade", "inputs": ["Pl", "M"], "params": {"mask_channel": "auto"}},
+            {"name": "G2", "type": "Grade", "inputs": ["Pl", "M"], "params": {"mask_channel": "R"}}])");
+        const std::string t = nk::exportNodes(nodes).text;
+        CHECK(t.find("maskChannelInput rgba.red") != std::string::npos);
+        CHECK(t.find("maskChannelInput auto") == std::string::npos);
+        // the luminance plane: GPU and CPU give the same numbers
+        auto img = std::make_shared<Image>(Box(0, 0, 300, 200), ChannelSet{"R", "G", "B", "depth.Z"});
+        for (size_t i = 0; i < img->data.size(); ++i) img->data[i] = (float)((i * 2654435761u) % 10007) / 3001.0f - 0.7f;
+        const MaskPlane cpu = maskPlane(img, "auto", false);
+        CHECK(cpu.ch == 0 && cpu.img && cpu.img->nch() == 1);
+        CHECK_NEAR(cpu.img->at(17, 9, 0), 0.2126f * img->at(17, 9, 0) + 0.7152f * img->at(17, 9, 1) + 0.0722f * img->at(17, 9, 2), 1e-6);
+        if (gpu::available()) {
+            gpu::setRoute(gpu::RouteMode::Gpu);
+            const auto jobs = gpu::routedGpuJobs("mask_luma");
+            const MaskPlane g = maskPlane(img, "auto", true);
+            gpu::setRoute(gpu::RouteMode::Auto);
+            CHECK(gpu::routedGpuJobs("mask_luma") > jobs);
+            double worst = 0;
+            for (size_t i = 0; i < cpu.img->data.size(); ++i) worst = std::max(worst, (double)std::fabs(cpu.img->data[i] - g.img->data[i]));
+            std::printf("    mask luma: max |cpu - gpu| %g\n", worst);
+            CHECK(worst == 0);
+        } else {
+            std::printf("    (no GPU: the GPU half skipped)\n");
+        }
+    });
+
     test("Grade reverse and (un)premult by; Saturation luminance math; Copy layers; Reformat types", [] {
         auto c = comp(json::array({
             {{"name", "K"}, {"type", "Constant"}, {"params", {{"color", {0.25, 0.5, 0.75, 0.5}}}}},
@@ -1705,16 +2312,28 @@ int main(int argc, char** argv) {
         ml::setHome((root / "home").string());
         setCacheRoot((root / "cache").string());
         fs::create_directories(root / "home");
-        auto heartbeat = [&](json tasks) {
+        // a worker from this Welder's ml folder reports it ("code"); one from before 0.3.2 doesn't
+        auto heartbeat = [&](json tasks, std::string code = ml::packageDir()) {
             const double now = std::chrono::duration<double>(std::chrono::system_clock::now().time_since_epoch()).count();
-            std::ofstream(root / "home" / "worker.json") << json{{"time", now}, {"job", nullptr}, {"tasks", tasks}}.dump();
+            json hb{{"time", now}, {"job", nullptr}, {"tasks", tasks}};
+            if (code != "-") hb["code"] = code;
+            std::ofstream(root / "home" / "worker.json") << hb.dump();
         };
         fs::create_directories(fs::path(ml::jobDir("ig1")));
         std::ofstream(fs::path(ml::jobDir("ig1")) / "job.json") << R"({"task": "imagegen", "params": {}})";
         heartbeat({"ltx", "imagegen"});
         CHECK(ml::workerInfo().online);
         CHECK(ml::ensureWorkerFor("ig1", nullptr));
-        CHECK(!fs::exists(root / "home" / "stop"));  // it knows the task: left alone
+        CHECK(!fs::exists(root / "home" / "stop"));  // it knows the task and runs this Welder's code: left alone
+        if (!ml::packageDir().empty()) {
+            // knows the task, but runs another Welder's ml folder (or doesn't say): stopped before a job is queued
+            for (std::string other : {(root / "old-welder" / "ml").string(), std::string("-")}) {
+                heartbeat({"ltx", "imagegen"}, other);
+                ml::queueJob("ig1");
+                CHECK(fs::exists(root / "home" / "stop"));
+                fs::remove(root / "home" / "stop");
+            }
+        }
         heartbeat({"ltx", "depth"});
         CHECK(ml::ensureWorkerFor("ig1", nullptr));
         CHECK(fs::exists(root / "home" / "stop"));  // 0.1.0's worker: asked to stop so the new one starts
@@ -2396,6 +3015,26 @@ int main(int argc, char** argv) {
         CHECK(c->find("C")->format(e, 1).width == 32 && c->find("C")->format(e, 1).height == 24);
         CHECK(e.dod(c->find("T"), 1) == Box(5, 3, 37, 27));
         CHECK(e.dod(c->find("K"), 1) == Box(5, 4, 20, 15));
+    });
+
+    test("render scale: ImageGen's size follows the proxy, Match Input stays full size (#152)", [] {
+        auto c = comp(json::array({
+            {{"name", "C"}, {"type", "Constant"}, {"params", {{"color", {1, 1, 1, 1}}}}},
+            {{"name", "Gen"}, {"type", "ImageGen"}, {"inputs", {"C"}}, {"params", {{"width", 2048}, {"height", 2048}}}},
+        }));
+        auto* g = dynamic_cast<imagegen::ImageGenNode*>(c->find("Gen"));
+        CHECK(g != nullptr);
+        if (!g) return;
+        Engine e;
+        CHECK(g->format(e, 1).width == 2048 && g->format(e, 1).height == 2048);
+        e.setScale(0.5);
+        CHECK(g->format(e, 1).width == 1024 && g->format(e, 1).height == 1024);
+        CHECK(e.dod(g, 1) == Box(0, 0, 1024, 1024));
+        c->format.width = 1280;  // a 1280x720 plate: 640x360 at half scale
+        c->format.height = 720;
+        CHECK(c->find("C")->format(e, 1).width == 640);
+        CHECK(g->matchInput(e));
+        CHECK(g->params.num("width", 0, 0) == 1280 && g->params.num("height", 0, 0) == 720);
     });
 
     test("render scale: proxy renders match the full render downsampled", [] {
@@ -3157,6 +3796,79 @@ int main(int argc, char** argv) {
         CHECK(px(gw, 30, 24, "A") < 0.5f);
     });
 
+    test("Curves: weighted Bezier tangents, loop / ping-pong / relative / linear extrapolation (#139)", [] {
+        // no weights: the Hermite curve; weights of a third of the segment: the same curve
+        json h = {{"keys", {{0, 0, {{"i", "user"}, {"r", 0.0}}}, {10, 10, {{"i", "user"}, {"r", 0.0}}}}}};
+        json w = h;
+        w["keys"][0][2]["rw"] = 10.0 / 3;
+        w["keys"][1][2]["lw"] = 10.0 / 3;
+        for (double f : {1.0, 2.5, 5.0, 7.0, 9.5}) CHECK_NEAR(params::evalCurve(w, f), params::evalCurve(h, f), 1e-6);
+        // long flat handles: an ease that stays near 0 longer, still 5 halfway (symmetric)
+        w["keys"][0][2]["rw"] = 9.0;
+        w["keys"][1][2]["lw"] = 9.0;
+        CHECK(params::evalCurve(w, 2) < params::evalCurve(h, 2) - 0.1);
+        CHECK_NEAR(params::evalCurve(w, 5), 5, 1e-6);
+        CHECK(params::evalCurve(w, 9) > params::evalCurve(h, 9) + 0.1);
+        // extrapolation
+        json c = {{"keys", {{0, 0}, {10, 10}}}, {"interp", "linear"}};
+        CHECK_NEAR(params::evalCurve(c, 15), 10, 1e-9);  // constant
+        c["post"] = "loop";
+        CHECK_NEAR(params::evalCurve(c, 13), 3, 1e-9);
+        CHECK_NEAR(params::evalCurve(c, 27), 7, 1e-9);
+        c["post"] = "pingpong";
+        CHECK_NEAR(params::evalCurve(c, 13), 7, 1e-9);
+        CHECK_NEAR(params::evalCurve(c, 23), 3, 1e-9);
+        c["post"] = "relative";
+        CHECK_NEAR(params::evalCurve(c, 13), 13, 1e-9);
+        CHECK_NEAR(params::evalCurve(c, 25), 25, 1e-9);
+        c["post"] = "linear";
+        CHECK_NEAR(params::evalCurve(c, 20), 20, 1e-9);
+        c["pre"] = "loop";
+        CHECK_NEAR(params::evalCurve(c, -3), 7, 1e-9);
+        c["pre"] = "relative";
+        CHECK_NEAR(params::evalCurve(c, -3), -3, 1e-9);
+        CHECK_NEAR(params::evalCurve(c, 4), 4, 1e-9);  // between the keys: unchanged
+    });
+
+    test("Text: outline, drop shadow, box behind, text only, more operations; the same in any tiles (#108)", [] {
+        json nodes = json::array({
+            {{"name", "Bg"}, {"type", "Constant"}, {"params", {{"color", {0, 0, 1, 1}}}}},
+            {{"name", "T"}, {"type", "Text"}, {"inputs", {"Bg"}},
+             {"params", {{"message", "I"}, {"size", 60}, {"box", {0, 0, 128, 96}}, {"xjustify", "center"}, {"yjustify", "center"},
+                         {"color", {1, 1, 1, 1}}, {"outline", 4}, {"outline_color", {1, 0, 0, 1}}, {"shadow", true},
+                         {"shadow_offset", {20, 0}}, {"shadow_softness", 0}, {"shadow_color", {0, 1, 0, 1}}}}},
+        });
+        auto c1 = comp(nodes, 128, 96), c2 = comp(nodes, 128, 96);
+        auto big = render(*c1, "T", 1, 4096), small = render(*c2, "T", 1, 16);
+        double worst = 0;
+        for (int y = 0; y < 96; ++y)
+            for (int x = 0; x < 128; ++x)
+                for (const char* ch : {"R", "G", "B", "A"}) worst = std::max(worst, (double)std::fabs(px(big, x, y, ch) - px(small, x, y, ch)));
+        CHECK(worst < 1e-5);
+        // along the middle row: white letter, red outline beside it, then the green shadow to the right
+        int white = -1, red = -1, green = -1;
+        for (int x = 0; x < 128; ++x) {
+            const float r = px(big, x, 48, "R"), g = px(big, x, 48, "G"), b = px(big, x, 48, "B");
+            if (white < 0 && r > 0.9f && g > 0.9f && b > 0.9f) white = x;
+            if (red < 0 && r > 0.9f && g < 0.1f) red = x;
+            if (g > 0.9f && r < 0.1f) green = x;
+        }
+        std::printf("    first white %d, first red %d, last green %d\n", white, red, green);
+        CHECK(white > 0 && red >= 0 && red < white && green > white + 10);
+        CHECK_NEAR(px(big, 2, 2, "B"), 1, 1e-6);  // the background elsewhere
+        // text only: no background; a box behind
+        auto c3 = comp(json::array({nodes[0], {{"name", "T"}, {"type", "Text"}, {"inputs", {"Bg"}},
+                                               {"params", {{"message", "I"}, {"size", 40}, {"box", {0, 0, 128, 96}}, {"xjustify", "center"},
+                                                           {"yjustify", "center"}, {"text_only", true}, {"box_bg", true}, {"box_margin", 10},
+                                                           {"box_color", {1, 1, 0, 1}}}}}}),
+                       128, 96);
+        auto to = render(*c3, "T");
+        CHECK_NEAR(px(to, 2, 2, "A"), 0, 1e-6);  // transparent away from the text
+        CHECK_NEAR(px(to, 2, 2, "B"), 0, 1e-6);
+        bool boxSeen = false;
+        for (int x = 0; x < 128; ++x) boxSeen |= px(to, x, 48, "R") > 0.9f && px(to, x, 48, "B") < 0.1f && px(to, x, 48, "A") > 0.9f;
+        CHECK(boxSeen);
+    });
     test("draw extras: Text, Rectangle, Grid, ColorBars, ColorWheel, Grain, Dither, Glint, Flare, MarkerRemoval, CurveTool", [] {
         auto c = comp(json::array({
             {{"name", "Bg"}, {"type", "Constant"}, {"params", {{"color", {0, 0, 0, 1}}}}},
@@ -3200,6 +3912,21 @@ int main(int argc, char** argv) {
         auto ct = curveToolFrame(e, c->find("CT"), 1);
         CHECK(ct.contains("crop") && ct["crop"][0].get<int>() == 30 && ct["crop"][3].get<int>() == 24);
         CHECK(ct["max"][0].get<double>() == 30.5);
+    });
+
+    test("Markup: a note with a frame shows on that frame only (#166)", [] {
+        json items = json::array({
+            {{"name", "Box1"}, {"kind", "box"}, {"rect", {10, 10, 30, 30}}, {"fill", true}, {"color", {1, 0, 0, 1}}, {"frame", 3}},
+            {{"name", "Box2"}, {"kind", "box"}, {"rect", {34, 10, 54, 30}}, {"fill", true}, {"color", {0, 1, 0, 1}}},
+        });
+        auto c = comp(json::array({
+            {{"name", "Bg"}, {"type", "Constant"}, {"params", {{"color", {0.2, 0.2, 0.2, 1}}}}},
+            {{"name", "M"}, {"type", "Markup"}, {"inputs", {"Bg"}}, {"params", {{"items", items}}}},
+        }));
+        CHECK_NEAR(px(render(*c, "M", 3), 20, 20, "R"), 1, 1e-4);    // on its frame
+        CHECK_NEAR(px(render(*c, "M", 4), 20, 20, "R"), 0.2, 1e-4);  // not on the next
+        CHECK_NEAR(px(render(*c, "M", 4), 44, 20, "G"), 1, 1e-4);    // the other one: every frame
+        CHECK(markup::onFrame(items[0], 3.2) && !markup::onFrame(items[0], 4) && markup::onFrame(items[1], 99));
     });
 
     test("Markup: strokes, boxes, circles and text over the input; moving; half resolution", [] {
@@ -3280,6 +4007,134 @@ int main(int argc, char** argv) {
         double d = 0;
         for (size_t i = 0; i < w->data.size(); ++i) d = std::max(d, (double)std::fabs(w->data[i] - w16->data[i]));
         CHECK_NEAR(d, 0.0, 1e-4);
+    });
+
+    test("SplineWarp mask: black stays put, white warps (#100)", [] {
+        auto rect = [](double x1, double y1, double x2, double y2) {
+            return json::array({{x1, y1, 0, 0, 0, 0, 0, 0}, {x2, y1, 0, 0, 0, 0, 0, 0}, {x2, y2, 0, 0, 0, 0, 0, 0}, {x1, y2, 0, 0, 0, 0, 0, 0}});
+        };
+        json shape = {{"name", "Bezier1"}, {"kind", "bezier"}, {"closed", true}, {"points", rect(40, 40, 60, 60)}, {"points_b", rect(52, 40, 72, 60)}};
+        auto c = comp(json::array({
+            {{"name", "C"}, {"type", "Constant"}, {"params", {{"color", {1, 1, 1, 1}}}}},
+            {{"name", "K"}, {"type", "Crop"}, {"inputs", {"C"}}, {"params", {{"box", {40, 40, 60, 60}}}}},
+            {{"name", "Black"}, {"type", "Constant"}, {"params", {{"color", {0, 0, 0, 0}}}}},
+            {{"name", "White"}, {"type", "Constant"}, {"params", {{"color", {1, 1, 1, 1}}}}},
+            {{"name", "WK"}, {"type", "SplineWarp"}, {"inputs", {"K", "Black"}}, {"params", {{"shapes", json::array({shape})}}}},
+            {{"name", "WW"}, {"type", "SplineWarp"}, {"inputs", {"K", "White"}}, {"params", {{"shapes", json::array({shape})}}}},
+            {{"name", "W"}, {"type", "SplineWarp"}, {"inputs", {"K"}}, {"params", {{"shapes", json::array({shape})}}}},
+        }), 128, 100);
+        auto k = render(*c, "WK");
+        CHECK(px(k, 44, 50, "A") > 0.99f);  // not moved
+        CHECK(px(k, 68, 50, "A") < 0.01f);
+        auto ww = render(*c, "WW"), w = render(*c, "W");
+        CHECK_NEAR(px(ww, 68, 50, "A"), px(w, 68, 50, "A"), 1e-5);
+    });
+
+    test("open spline: a width that changes along it has no lumps at the points (#146)", [] {
+        // a straight line 100 px wide at the middle point, 20 at the ends: its edge is straight from end
+        // to middle, so halfway along it is about 30 px from the centre line - not the middle's 50
+        roto::Pts pts(3);
+        pts[0].x = 100, pts[0].y = 300;
+        pts[1].x = 400, pts[1].y = 300, pts[1].dw = 80;
+        pts[2].x = 700, pts[2].y = 300;
+        pts[0].rx = 100, pts[1].lx = -100, pts[1].rx = 100, pts[2].lx = -100;
+        roto::Region rg{0, 0, 800, 600};
+        std::vector<float> cov;
+        roto::rasterizeOpen(pts, 1.0, rg, 20, 0, 1, cov);
+        auto at = [&](int x, int y) { return cov[(size_t)y * 800 + x]; };
+        CHECK(at(400, 300 + 48) > 0.5f);  // the middle: 50 each side
+        CHECK(at(250, 300 + 25) > 0.5f);  // halfway: about 30
+        CHECK(at(250, 300 + 40) < 0.01f);  // (a lump here before)
+    });
+
+    test("roto: per-point feather has no half-alpha seam at the inner curve (#161)", [] {
+        // a square feathered 20 px inwards (and, second pass, outwards) at every point: going in from
+        // outside, alpha only ever rises - no darker line where the ramp meets the solid inside
+        for (double dir : {-1.0, 1.0}) {
+            roto::Pts pts = roto::rectangle(100.3, 100.3, 300.7, 300.7);
+            const double c = 200.5;
+            for (auto& p : pts) {
+                p.fx = (p.x < c ? -1 : 1) * 20 * dir;
+                p.fy = (p.y < c ? -1 : 1) * 20 * dir;
+            }
+            roto::Region rg{0, 0, 400, 400};
+            std::vector<float> cov;
+            roto::rasterizeShape(pts, 1.0, rg, 0, 1, cov);
+            auto at = [&](int x, int y) { return cov[(size_t)y * 400 + x]; };
+            for (int y : {150, 200, 251}) {
+                float prev = 0;
+                bool ok = true;
+                for (int x = 40; x <= 200; ++x) {
+                    if (at(x, y) < prev - 0.02f) ok = false;
+                    prev = std::max(prev, at(x, y));
+                }
+                CHECK(ok);
+            }
+            CHECK(at(200, 200) > 0.99f);
+            CHECK(at(60, 200) < 0.01f);
+        }
+    });
+
+    test("roto: feather points have their own tangents (#147)", [] {
+        // a square feathered 20 px out at every point; the right edge's feather bent out by its tangents
+        roto::Pts pts = roto::rectangle(100.3, 100.3, 300.7, 300.7);
+        const double c = 200.5;
+        for (auto& p : pts) {
+            p.fx = (p.x < c ? -1 : 1) * 20;
+            p.fy = (p.y < c ? -1 : 1) * 20;
+        }
+        roto::Region rg{0, 0, 420, 420};
+        std::vector<float> flat, bent;
+        roto::rasterizeShape(pts, 1.0, rg, 0, 1, flat);
+        roto::Pts b = pts;
+        b[1].frx = 60, b[1].fry = 0;  // (x2, y1) out to the right, and (x2, y2) coming in from the right
+        b[2].flx = 60, b[2].fly = 0;
+        CHECK(b[1].featherTangents() && b[1].feathered() && !pts[1].featherTangents());
+        roto::rasterizeShape(b, 1.0, rg, 0, 1, bent);
+        auto at = [&](const std::vector<float>& v, int x, int y) { return v[(size_t)y * 420 + x]; };
+        CHECK(at(flat, 340, 200) < 0.01f);  // past the straight feather edge (x 320.7)
+        CHECK(at(bent, 340, 200) > 0.2f);   // inside the bent one (it reaches x ~366)
+        CHECK(at(bent, 200, 200) > 0.99f);
+        CHECK(at(bent, 60, 200) < 0.01f);   // the other sides as they were
+        CHECK(std::fabs(at(bent, 90, 200) - at(flat, 90, 200)) < 0.02f);
+
+        // stored as values 12-15, and back
+        roto::Pts back = roto::parsePts(roto::ptsJson(b));
+        CHECK_NEAR(back[1].frx, 60, 1e-9);
+        CHECK_NEAR(back[2].flx, 60, 1e-9);
+        CHECK(roto::ptsJson(pts)[1].size() == 8);  // (none: the old 8 values)
+        CHECK(roto::ptsJson(b)[1].size() == 15);
+
+        // the feather curve has the tangents; splitting a segment leaves it where it was
+        roto::Pts fc = roto::featherCurve(b);
+        CHECK_NEAR(fc[1].rx, b[1].rx + 60, 1e-9);
+        roto::Pts sp = roto::splitSegment(b, true, 1, 0.3);
+        auto onFeather = [](const roto::Pts& q, bool closed) { return roto::flatten(roto::featherCurve(q), closed, 1.0); };
+        const auto before = onFeather(b, true), after = onFeather(sp, true);
+        double worst = 0;  // every vertex of the split feather lies on the old one
+        for (auto& v : after) {
+            double best = 1e9;
+            for (size_t k = 0; k < before.size(); ++k) {
+                const auto& a = before[k];
+                const auto& e = before[(k + 1) % before.size()];
+                const double dx = e.x - a.x, dy = e.y - a.y, l2 = dx * dx + dy * dy;
+                const double t = l2 > 0 ? std::clamp(((v.x - a.x) * dx + (v.y - a.y) * dy) / l2, 0.0, 1.0) : 0.0;
+                best = std::min(best, std::hypot(a.x + t * dx - v.x, a.y + t * dy - v.y));
+            }
+            worst = std::max(worst, best);
+        }
+        CHECK(worst < 0.6);
+
+        // a transform carries them: a projective map through mapPt agrees with the affine path
+        json sh = {{"name", "B"}, {"points", roto::ptsJson(b)}, {"transform", {{"translate", {10, 5}}, {"rotate", 30.0}, {"center", {200, 200}}}}};
+        roto::Pts cv = roto::curveAt(sh, 1);
+        roto::Xf m = roto::transformAt(sh, 1);
+        roto::Pt mp = roto::mapPt(b[1], [&](double x, double y) { return m.apply(x, y); });
+        CHECK_NEAR(mp.frx, cv[1].frx, 1e-6);
+        CHECK_NEAR(mp.fry, cv[1].fry, 1e-6);
+        // a cusp takes the feather's tangents off too
+        roto::cuspPoint(b, 1);
+        CHECK(!b[1].featherTangents());
     });
 
     test("cache respects its byte budget", [] {
@@ -4306,6 +5161,171 @@ int main(int argc, char** argv) {
         clone->inputs = {c->find("P")};
         CHECK_NEAR(px(render(*c, "Clone"), 1, 1, "A"), 0., 1e-6);
     });
+    test("rotopaint: every stroke has an alpha; with replace each is the stroke alone (#20)", [] {
+        // a plate whose alpha is 0 (an RGB plate): before, only paint strokes made any alpha
+        for (const char* tool : {"clone", "blur", "smear", "dodge", "burn", "sharpen", "repair"}) {
+            json st = {{"name", "S1"}, {"kind", "stroke"}, {"tool", tool}, {"size", 12}, {"hardness", 0.95}, {"effect", 1.0},
+                       {"offset", {-4, 0}}, {"points", {{20, 24, 1}, {40, 24, 1}}}};
+            for (bool rep : {false, true}) {
+                auto c = comp(json::array({
+                    {{"name", "K"}, {"type", "Constant"}, {"params", {{"color", {0.4, 0.4, 0.4, 0}}}}},
+                    {{"name", "RP"}, {"type", "RotoPaint"}, {"inputs", {"K"}},
+                     {"params", {{"replace", rep}, {"output", "rgba"}, {"shapes", json::array({st})}}}},
+                }), 64, 48);
+                auto img = render(*c, "RP");
+                const float a = px(img, 30, 24, "A"), r = px(img, 30, 24, "R");
+                if (a < 0.9f) std::printf("  %s replace %d: alpha %g\n", tool, (int)rep, a);
+                CHECK(a > 0.9f);
+                // the picture is still there (not black: replace starts empty, the tools take the input)
+                const float want = std::string(tool) == "dodge" ? 0.6f : std::string(tool) == "burn" ? 0.2f : 0.4f;
+                if (std::fabs(r - want) > 0.05f) std::printf("  %s replace %d: R %g, want %g\n", tool, (int)rep, r, want);
+                CHECK_NEAR(r, want, 0.05);
+                if (rep) CHECK_NEAR(px(img, 5, 5, "A"), 0, 1e-6);  // outside the stroke: nothing
+            }
+        }
+    });
+
+    test("rotopaint: replace with an alpha is the painted picture, premultiplied (#20)", [] {
+        // a red paint stroke, then a dodge stroke over it: the dodge works on the red (the painted
+        // picture), not on the grey input, and outside the strokes everything is 0
+        json paint = {{"name", "P1"}, {"kind", "stroke"}, {"tool", "paint"}, {"size", 12}, {"hardness", 0.95},
+                      {"color", {1, 0, 0, 1}}, {"points", {{20, 24, 1}, {40, 24, 1}}}};
+        json dodge = {{"name", "D1"}, {"kind", "stroke"}, {"tool", "dodge"}, {"size", 12}, {"hardness", 0.95}, {"effect", 1.0},
+                      {"points", {{20, 24, 1}, {40, 24, 1}}}};
+        auto c = comp(json::array({
+            {{"name", "K"}, {"type", "Constant"}, {"params", {{"color", {0.4, 0.4, 0.4, 1}}}}},
+            {{"name", "RP"}, {"type", "RotoPaint"}, {"inputs", {"K"}},
+             {"params", {{"replace", true}, {"output", "rgba"}, {"shapes", json::array({paint, dodge})}}}},
+        }), 64, 48);
+        auto img = render(*c, "RP");
+        CHECK(px(img, 30, 24, "R") > 1.2f);  // red, dodged (was 0.6: the grey input dodged)
+        CHECK_NEAR(px(img, 30, 24, "G"), 0, 1e-4);
+        CHECK(px(img, 30, 24, "A") > 0.9f);
+        CHECK_NEAR(px(img, 5, 5, "R"), 0, 1e-6);
+        CHECK_NEAR(px(img, 5, 5, "A"), 0, 1e-6);
+    });
+
+    test("rotopaint: a replace patch merged back over the plate is the painted picture, edges too (#20)", [] {
+        // soft strokes over a plate with detail: the patch over the plate must give back exactly what
+        // painting without replace gives (the edges were counted twice: slightly off when merged back)
+        json paint = {{"name", "P1"}, {"kind", "stroke"}, {"tool", "paint"}, {"size", 14}, {"hardness", 0.2},
+                      {"opacity", 0.8}, {"color", {1, 0.2, 0, 1}}, {"points", {{16, 24, 1}, {44, 24, 1}}}};
+        json clone = {{"name", "C1"}, {"kind", "stroke"}, {"tool", "clone"}, {"size", 16}, {"hardness", 0.1},
+                      {"offset", {-6, 3}}, {"points", {{24, 18, 1}, {40, 30, 1}}}};
+        json blur = {{"name", "B1"}, {"kind", "stroke"}, {"tool", "blur"}, {"size", 10}, {"hardness", 0.3}, {"effect", 1.0},
+                     {"points", {{30, 12, 1}, {30, 36, 1}}}};
+        for (int which = 0; which < 3; ++which) {
+            const json strokes = which == 0 ? json::array({paint}) : which == 1 ? json::array({clone}) : json::array({paint, clone, blur});
+            auto c = comp(json::array({
+                {{"name", "N"}, {"type", "Noise"}, {"params", {{"size", 6}}}},
+                {{"name", "Plain"}, {"type", "RotoPaint"}, {"inputs", {"N"}}, {"params", {{"output", "rgba"}, {"shapes", strokes}}}},
+                {{"name", "Patch"}, {"type", "RotoPaint"}, {"inputs", {"N"}},
+                 {"params", {{"replace", true}, {"output", "rgba"}, {"shapes", strokes}}}},
+                {{"name", "M"}, {"type", "Merge"}, {"inputs", {"N", "Patch"}}},
+            }), 64, 48);
+            auto plain = render(*c, "Plain"), merged = render(*c, "M");
+            double worst = 0;
+            for (int y = 4; y < 44; ++y)
+                for (int x = 4; x < 60; ++x)
+                    for (const char* ch : {"R", "G", "B"}) worst = std::max(worst, (double)std::fabs(px(plain, x, y, ch) - px(merged, x, y, ch)));
+            if (worst > 1e-4) std::printf("  strokes %d: worst difference %g\n", which, worst);
+            CHECK(worst < 1e-4);
+        }
+    });
+
+    test("rotopaint: a clone from fg takes the painted picture, strokes under it included (#166)", [] {
+        json paint = {{"name", "P1"}, {"kind", "stroke"}, {"tool", "paint"}, {"size", 10}, {"hardness", 0.95},
+                      {"color", {1, 0, 0, 1}}, {"points", {{14, 24, 1}, {26, 24, 1}}}};
+        auto cloneFrom = [&](const char* src) {
+            json cl = {{"name", "C1"}, {"kind", "stroke"}, {"tool", "clone"}, {"size", 10}, {"hardness", 0.95},
+                       {"offset", {24, 0}}, {"source", src}, {"points", {{38, 24, 1}, {50, 24, 1}}}};
+            auto c = comp(json::array({
+                {{"name", "K"}, {"type", "Constant"}, {"params", {{"color", {0.2, 0.2, 0.2, 1}}}}},
+                {{"name", "RP"}, {"type", "RotoPaint"}, {"inputs", {"K"}}, {"params", {{"shapes", json::array({paint, cl})}}}},
+            }), 64, 48);
+            return render(*c, "RP");
+        };
+        auto fg = cloneFrom("fg"), bg = cloneFrom("bg");
+        CHECK_NEAR(px(fg, 44, 24, "R"), 1.0, 0.02);  // the red stroke, cloned
+        CHECK_NEAR(px(fg, 44, 24, "G"), 0.0, 0.02);
+        CHECK_NEAR(px(bg, 44, 24, "R"), 0.2, 0.02);  // the plate as it comes in
+        CHECK_NEAR(px(fg, 20, 24, "R"), 1.0, 0.02);  // (the red stroke itself)
+    });
+
+    test("lookup curves: cusp and flat points (#166)", [] {
+        // smooth: a plateau's edges overshoot; flat: they don't; cusp: straight to the neighbours
+        const json pts = json::array({json::array({0, 0}), json::array({0.3, 1}), json::array({0.7, 1}), json::array({1, 0})});
+        LookupCurve smooth = LookupCurve::fromJson(pts);
+        double top = 0;
+        for (int i = 0; i <= 100; ++i) top = std::max(top, smooth.eval(i / 100.0));
+        CHECK(top > 1.01);
+        json fl = pts;
+        for (auto& p : fl) p.push_back("flat");
+        LookupCurve flat = LookupCurve::fromJson(fl);
+        top = 0;
+        for (int i = 0; i <= 100; ++i) top = std::max(top, flat.eval(i / 100.0));
+        CHECK_NEAR(top, 1.0, 1e-9);
+        CHECK_NEAR(flat.eval(0.5), 1.0, 1e-9);
+        json cu = pts;
+        for (auto& p : cu) p.push_back("cusp");
+        LookupCurve cusp = LookupCurve::fromJson(cu);
+        CHECK_NEAR(cusp.eval(0.15), 0.5, 1e-9);  // a straight line from (0, 0) to (0.3, 1)
+        CHECK_NEAR(cusp.eval(0.5), 1.0, 1e-9);
+        // a point's kind stays with it when the points come out of order
+        json mixed = json::array({json::array({1, 0}), json::array({0.3, 1, "cusp"}), json::array({0, 0})});
+        LookupCurve m = LookupCurve::fromJson(mixed);
+        CHECK(m.kind(1) == kCurveCusp && m.kind(0) == kCurveSmooth && m.kind(2) == kCurveSmooth);
+    });
+
+    test("EdgeExtend: edge colours carry the edge's own colours straight out; erode skips a bad edge (#164)", [] {
+        json red = {{"name", "R"}, {"points", roto::ptsJson(roto::rectangle(20, 12, 32, 36))}, {"color", {1, 0, 0, 1}}};
+        json blue = {{"name", "B"}, {"points", roto::ptsJson(roto::rectangle(32, 12, 44, 36))}, {"color", {0, 0, 1, 1}}};
+        json rim = {{"name", "W"}, {"points", roto::ptsJson(roto::rectangle(42, 12, 44, 36))}, {"color", {1, 1, 1, 1}}};  // a bright edge
+        auto c = comp(json::array({
+            {{"name", "Ro"}, {"type", "Roto"}, {"params", {{"output", "rgba"}, {"shapes", json::array({red, blue, rim})}}}},
+            {{"name", "E0"}, {"type", "EdgeExtend"}, {"inputs", {"Ro"}}, {"params", {{"mode", "edge colours"}, {"size", 30}}}},
+            {{"name", "E2"}, {"type", "EdgeExtend"}, {"inputs", {"Ro"}}, {"params", {{"mode", "edge colours"}, {"size", 30}, {"erode", 4}}}},
+            {{"name", "Es"}, {"type", "EdgeExtend"}, {"inputs", {"Ro"}}, {"params", {{"size", 30}}}},
+        }), 64, 48);
+        auto e0 = render(*c, "E0"), e2 = render(*c, "E2"), es = render(*c, "Es");
+        CHECK_NEAR(px(e0, 8, 24, "R"), 1, 1e-5);   // left of the red: red, exactly
+        CHECK_NEAR(px(e0, 8, 24, "B"), 0, 1e-5);
+        CHECK_NEAR(px(e0, 56, 24, "G"), 1, 1e-5);  // right of the white rim: the rim's white
+        CHECK_NEAR(px(e2, 56, 24, "B"), 1, 1e-5);  // eroded past the rim: the blue inside it
+        CHECK_NEAR(px(e2, 56, 24, "G"), 0, 1e-5);
+        CHECK_NEAR(px(e2, 43, 24, "G"), 0, 1e-5);  // and the rim itself replaced
+        CHECK_NEAR(px(e2, 26, 24, "R"), 1, 1e-5);  // well inside: untouched
+        CHECK_NEAR(px(e0, 8, 24, "A"), 0, 1e-6);   // alpha as it was
+        CHECK(px(es, 8, 24, "B") > 0.01f);         // (the smooth fill blends the colours around)
+    });
+
+    test("keyers: garbage and core mattes; IBKGimme HDR keeps a bright tinted highlight (#164)", [] {
+        json left = {{"name", "L"}, {"points", roto::ptsJson(roto::rectangle(0, 0, 16, 32))}};
+        json right = {{"name", "Rr"}, {"points", roto::ptsJson(roto::rectangle(16, 0, 32, 32))}};
+        auto c = comp(json::array({
+            {{"name", "Scr"}, {"type", "Constant"}, {"params", {{"color", {0.1, 0.7, 0.1, 1}}}}},
+            {{"name", "Hi"}, {"type", "Constant"}, {"params", {{"color", {6.0, 6.6, 6.0, 1}}}}},  // a bright highlight, a little green
+            {{"name", "G"}, {"type", "Roto"}, {"params", {{"shapes", json::array({left})}}}},
+            {{"name", "Co"}, {"type", "Roto"}, {"params", {{"shapes", json::array({right})}}}},
+            {{"name", "K"}, {"type", "Keyer"}, {"inputs", {"Scr", "G", "Co"}}, {"params", {{"range", {0, 0.1, 1, 1}}}}},
+            {{"name", "CK"}, {"type", "ChromaKeyer"}, {"inputs", {"Scr", "G", "Co"}}, {"params", {{"screen_color", {0.1, 0.7, 0.1, 1}}}}},
+            {{"name", "Q"}, {"type", "Qualifier"}, {"inputs", {"Scr", "G", "Co"}}, {"params", {{"use_hue", false}, {"use_sat", false}, {"use_luma", false}}}},
+            {{"name", "I0"}, {"type", "IBKGimme"}, {"inputs", {"Hi", "Scr"}}},
+            {{"name", "I1"}, {"type", "IBKGimme"}, {"inputs", {"Hi", "Scr"}}, {"params", {{"hdr", true}}}},
+            {{"name", "IG"}, {"type", "IBKGimme"}, {"inputs", {"Scr", "Scr", nullptr, "G", "Co"}}},
+        }), 32, 32);
+        auto k = render(*c, "K"), ck = render(*c, "CK"), q = render(*c, "Q"), ig = render(*c, "IG");
+        CHECK_NEAR(px(k, 8, 16, "A"), 0, 1e-6);   // garbage: out
+        CHECK_NEAR(px(ck, 24, 16, "A"), 1, 1e-6); // core: in (the screen itself keys to 0 without it)
+        CHECK_NEAR(px(q, 8, 16, "A"), 0, 1e-6);
+        CHECK_NEAR(px(ig, 8, 16, "A"), 0, 1e-6);
+        CHECK_NEAR(px(ig, 24, 16, "A"), 1, 1e-6);
+        const float a0 = px(render(*c, "I0"), 8, 8, "A"), a1 = px(render(*c, "I1"), 8, 8, "A");
+        if (!(a1 > 0.9f && a0 < 0.5f)) std::printf("  IBKGimme highlight alpha: %g plain, %g HDR\n", a0, a1);
+        CHECK(a0 < 0.5f);
+        CHECK(a1 > 0.9f);
+    });
+
     test("Keyer: the default range keys luminance, not a solid white alpha (#31)", [] {
         auto c = comp(json::array({
             {{"name", "Dark"}, {"type", "Constant"}, {"params", {{"color", {0.1, 0.1, 0.1, 1}}}}},
@@ -5270,6 +6290,98 @@ int main(int argc, char** argv) {
             CHECK(kc && cam->project(V3(0.3, 0.2, -0.4), 64, 48, u1, v1) && kc->project(V3(0.3, 0.2, -0.4), 64, 48, u2, v2));
             CHECK(std::fabs(u1 - u2) < 1e-3 && std::fabs(v1 - v2) < 1e-3);
         }
+    });
+
+    test("Alembic export: VanishingCamera + Scene3D cards, read back", [] {
+        using cam3d::V3;
+        namespace AG = Alembic::AbcGeom;
+        json p = vanish::starterLines(64, 48);
+        p["image_size"] = {64, 48};
+        json sp = json::object();
+        scene3d::writeCard(sp, "Floor", V3(0, 0, 0), V3(-90, 0, 0), 4, 4);
+        scene3d::writeCard(sp, "Wall", V3(0, 1, -2), V3(0, 0, 0), 2, 1);
+        sp["Wall/translate"] = {{{"keys", {{1, 0.0}, {5, 2.0}}}, {"interp", "linear"}}, 1, -2};
+        auto c = comp(json::array({{{"name", "V"}, {"type", "VanishingCamera"}, {"params", p}},
+                                   {{"name", "S"}, {"type", "Scene3D"}, {"params", sp}, {"inputs", {nullptr, "V"}}},
+                                   {{"name", "Cube1"}, {"type", "Cube"}}}));
+        c->firstFrame = 1;
+        c->lastFrame = 5;
+        c->fps = 25;
+        Node* v = c->find("V");
+        auto roots = abcexport::exportRoots(*c, v);
+        CHECK(roots.size() == 2 && roots[1] == c->find("S"));
+        abcexport::Scene s = abcexport::gather(*c, roots, 1, 5, nullptr);
+        // the Scene3D shows V's camera: written once, as V
+        CHECK(s.cameras.size() == 1 && s.cameras[0].name == "V" && s.cameras[0].samples.size() == 1);
+        CHECK(s.meshes.size() == 2 && s.frames == 5);
+        const abcexport::MeshTrack* floor = nullptr;
+        const abcexport::MeshTrack* wall = nullptr;
+        for (auto& m : s.meshes) (m.name == "Floor" ? floor : wall) = &m;
+        CHECK(floor && wall && wall->name == "Wall" && floor->quad && floor->samples.size() == 1 && wall->samples.size() == 5);
+        CHECK(s.summary() == "1 camera, 2 cards, frames 1-5");
+        const auto cam = *cam3d::cameraAt(v, 1);
+
+        const std::filesystem::path path = std::filesystem::temp_directory_path() / "welder_abc_test.abc";
+        std::string err;
+        CHECK(abcexport::write(path.string(), s, &err));
+        {
+            AG::IArchive ar(Alembic::AbcCoreOgawa::ReadArchive(), path.string());
+            AG::IObject top = ar.getTop();
+            CHECK(top.getNumChildren() == 3);
+            AG::IXform cx(top, "V");
+            AG::XformSample xs;
+            cx.getSchema().get(xs);
+            AG::M44d m = xs.getMatrix();
+            for (int i = 0; i < 3; ++i) {
+                CHECK(std::fabs(m[3][i] - cam.C[i]) < 1e-9);
+                for (int j = 0; j < 3; ++j) CHECK(std::fabs(m[j][i] - cam.R.m[i][j]) < 1e-9);
+            }
+            AG::ICamera ic(cx, "VShape");
+            AG::CameraSample cs;
+            ic.getSchema().get(cs);
+            CHECK(std::fabs(cs.getFocalLength() - cam.focal) < 1e-9);
+            CHECK(std::fabs(cs.getHorizontalAperture() - cam.haperture / 10) < 1e-9);
+            CHECK(std::fabs(cs.getVerticalAperture() - cam.haperture * 48 / 64 / 10) < 1e-9);
+            // the wall slides along X over the frames (25 fps from frame 1)
+            AG::IXform wx(top, "Wall");
+            CHECK(wx.getSchema().getNumSamples() == 5);
+            const auto ts = wx.getSchema().getTimeSampling();
+            CHECK(std::fabs(ts->getSampleTime(0) - 1.0 / 25) < 1e-9 && std::fabs(ts->getSampleTime(4) - 5.0 / 25) < 1e-9);
+            wx.getSchema().get(xs, AG::ISampleSelector((Alembic::Abc::index_t)4));
+            CHECK(std::fabs(xs.getMatrix()[3][0] - 2) < 1e-9 && std::fabs(xs.getMatrix()[3][2] + 2) < 1e-9);
+            CHECK(std::fabs(xs.getMatrix()[0][0] - 2) < 1e-9);  // its 2 x 1 size in the transform
+            // the floor: one clockwise quad; through its transform it lies flat on Y = 0, 4 x 4
+            AG::IXform fx(top, "Floor");
+            fx.getSchema().get(xs);
+            AG::IPolyMesh pm(fx, "FloorShape");
+            AG::IPolyMeshSchema::Sample ms;
+            pm.getSchema().get(ms);
+            CHECK(ms.getFaceCounts()->size() == 1 && (*ms.getFaceCounts())[0] == 4);
+            const auto& P = *ms.getPositions();
+            const auto& I = *ms.getFaceIndices();
+            AG::V3d w[4];
+            for (int k = 0; k < 4; ++k) {
+                AG::V3d q(P[I[k]].x, P[I[k]].y, P[I[k]].z);
+                xs.getMatrix().multVecMatrix(q, w[k]);
+                CHECK(std::fabs(w[k].y) < 1e-9 && std::fabs(std::fabs(w[k].x) - 2) < 1e-9);
+            }
+            // clockwise seen from above (+Y, the card's front): the right-hand normal points down
+            AG::V3d nrm = (w[1] - w[0]).cross(w[2] - w[0]);
+            CHECK(nrm.y < 0);
+        }
+        // a Cube: triangles, welded corners, facevarying UVs and normals
+        {
+            abcexport::Scene g = abcexport::gather(*c, {c->find("Cube1")}, 1, 1, nullptr);
+            CHECK(g.meshes.size() == 1 && !g.meshes[0].quad && g.cameras.empty());
+            CHECK(abcexport::write(path.string(), g, &err));
+            AG::IArchive ar(Alembic::AbcCoreOgawa::ReadArchive(), path.string());
+            AG::IPolyMesh pm(AG::IXform(ar.getTop(), "Cube1"), "Cube1Shape");
+            AG::IPolyMeshSchema::Sample ms;
+            pm.getSchema().get(ms);
+            CHECK(ms.getPositions()->size() == 8 && ms.getFaceCounts()->size() == 12);
+            CHECK(pm.getSchema().getUVsParam().valid() && pm.getSchema().getNormalsParam().valid());
+        }
+        std::filesystem::remove(path);
     });
 
     test("Scene3D: Insert / Match Move / Stabilize homographies round-trip on an animated camera", [] {
@@ -6605,6 +7717,50 @@ Connections:  {
         auto tri = render(*c3, "S");
         CHECK_NEAR(px(tri, 32, 24, "A"), 1.0, 1e-3);  // solid (not half see-through)
         CHECK_NEAR(px(tri, 32, 24, "B"), 0.6, 1e-3);
+    });
+    test("SphericalTransform: reads only the input it needs, same picture in any tiles (#125)", [] {
+        // every projection pair, rotated: small tiles (each reading its own part of the input) give
+        // the same picture as one big tile
+        for (const char* in : {"latlong", "cube", "mirror ball", "fisheye"})
+            for (const char* outp : {"latlong", "cube", "fisheye"}) {
+                json nodes = json::array({
+                    {{"name", "Src"}, {"type", "Plasma"}, {"params", {{"size", 8}, {"format", {256, 128}}}}},
+                    {{"name", "ST"}, {"type", "SphericalTransform"}, {"inputs", {"Src"}},
+                     {"params", {{"input_type", in}, {"output_type", outp}, {"rotate", {20, 75, 10}}, {"format", {160, 120}}}}},
+                });
+                auto c1 = comp(nodes, 160, 120), c2 = comp(nodes, 160, 120);
+                auto big = render(*c1, "ST", 1, 4096), small = render(*c2, "ST", 1, 16);
+                double worst = 0;
+                for (int y = 0; y < 120; ++y)
+                    for (int x = 0; x < 160; ++x)
+                        for (const char* ch : {"R", "G", "B", "A"}) worst = std::max(worst, (double)std::fabs(px(big, x, y, ch) - px(small, x, y, ch)));
+                if (worst > 1e-5) std::printf("    %s -> %s: worst %.3g\n", in, outp, worst);
+                CHECK(worst < 1e-5);
+            }
+        // a tile of a lat-long that looks at a small part of a big input reads about that part
+        Engine e;
+        auto c = comp(json::array({{{"name", "Src"}, {"type", "Constant"}, {"params", {{"format", {4000, 2000}}}}},
+                                   {{"name", "ST"}, {"type", "SphericalTransform"}, {"inputs", {"Src"}}}}),
+                      64, 48);
+        Node* st = c->find("ST");
+        const Box r = st->roi(e, 0, Box(1000, 800, 1064, 864), 1);
+        std::printf("    a 64x64 tile reads %dx%d of the 4000x2000 input\n", r.width(), r.height());
+        CHECK(r.width() < 200 && r.height() < 200);
+    });
+    test("ScanlineRender: no seam where a sphere's texture wraps around (#125)", [] {
+        // a flat grey texture on a sphere whose u = 0 / 1 seam faces the camera: every pixel on the
+        // sphere is that grey (the seam blended with transparent texels outside the texture before)
+        auto c = comp(json::array({{{"name", "T"}, {"type", "Constant"}, {"params", {{"color", {0.5, 0.5, 0.5, 1}}, {"format", {64, 32}}}}},
+                                   {{"name", "Ball"}, {"type", "Sphere"}, {"inputs", {"T"}}},
+                                   {{"name", "Cam"}, {"type", "Camera"}, {"params", {{"translate", {0, 0, 4}}}}},
+                                   {{"name", "S"}, {"type", "ScanlineRender"}, {"inputs", {nullptr, "Ball", "Cam"}}}}),
+                       200, 150);
+        auto im = render(*c, "S");
+        double lo = 1;
+        for (int y = 60; y < 90; ++y)
+            for (int x = 94; x < 106; ++x) lo = std::min(lo, (double)px(im, x, y, "R"));
+        std::printf("    darkest pixel across the seam: %.3f (texture 0.5)\n", lo);
+        CHECK(lo > 0.49);
     });
     test("ScanlineRender: a card that fills the default camera reproduces its texture; depth; projection", [] {
         const double d = 1.0 / (24.576 / 50);  // card width 1 fills the frame at this distance
@@ -8680,6 +9836,14 @@ Connections:  {
                 CHECK(crypto::findLayer(cs, "cryptomaterial").id.empty());
             }
             CHECK(crypto::findLayer({"crypto_material00.R", "crypto_material00.G"}, "cryptomaterial").id.size() == 1);
+        }
+        {  // a renderer's own layer name (Redshift's cryptoMesh, #120): listed for the layer menu, and found by it
+            ChannelSet cs = {"R", "G", "B", "A", "cryptoMesh00.R", "cryptoMesh00.G", "cryptoMesh00.B", "cryptoMesh00.A",
+                             "crypto_object00.R", "crypto_object00.G", "Plain00.R", "Plain00.G"};
+            auto names = crypto::layerNames(cs);
+            CHECK(names.size() == 2 && names[0] == "cryptoMesh" && names[1] == "crypto_object");
+            CHECK(crypto::findLayer(cs, "cryptoMesh").id.size() == 2);
+            CHECK(crypto::findLayer(cs, "cryptomesh").id.size() == 2);
         }
         // Defocus keeps the light: the mean over the middle of a checkerboard stays 0.5, small and large radii
         for (double r : {6.0, 60.0}) {

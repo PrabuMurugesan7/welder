@@ -97,7 +97,7 @@ else
 fi
 # The ML worker (Python; the AI nodes) next to the executable
 mkdir -p "$STAGE/bin/ml"
-cp -r "$ROOT/ml/strata_ml" "$ROOT/ml/strata_ml_worker.py" "$ROOT/ml/requirements.txt" "$ROOT/ml/requirements-corridorkey.txt" "$ROOT/ml/setup-ml.bat" "$ROOT/ml/requirements-directml.txt" "$ROOT/ml/detect-gpu.ps1" "$STAGE/bin/ml/"
+cp -r "$ROOT/ml/strata_ml" "$ROOT/ml/strata_ml_worker.py" "$ROOT/ml/requirements.txt" "$ROOT/ml/requirements-corridorkey.txt" "$ROOT/ml/setup-ml.bat" "$ROOT/ml/requirements-directml.txt" "$STAGE/bin/ml/"
 find "$STAGE/bin/ml" -name __pycache__ -prune -exec rm -rf {} +
 # models\: AI models installed by hand (a folder per model, each saying what goes in it)
 python3 "$ROOT/tools/make_model_folders.py" "$STAGE"
@@ -108,6 +108,8 @@ cp -r "$ROOT/licenses" "$STAGE/licenses"
 mkdir -p "$STAGE/examples/nk"
 cp "$ROOT"/examples/*.weld "$STAGE/examples/"
 cp "$ROOT"/examples/nk/*.nk "$STAGE/examples/nk/"
+mkdir -p "$STAGE/examples/scripts"
+cp -r "$ROOT"/examples/scripts/pipeline "$STAGE/examples/scripts/"   # production tracker publish examples (#166)
 python3 "$ROOT/tools/nk2strata.py" "$STAGE/examples/nk/shot010_comp_v003.nk" -q   # pre-translated copy
 REPO=$(grep -oP '^WELDER_GITHUB_REPO:STRING=\K.*' "$BUILD/CMakeCache.txt" || echo anishsreedhar/welder)
 sed -e "s/@VERSION@/$VERSION/g" -e "s#@REPO@#$REPO#g" "$ROOT/tools/windows/README-WINDOWS.txt" > "$STAGE/README-WINDOWS.txt"

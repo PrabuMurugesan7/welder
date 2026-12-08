@@ -258,12 +258,16 @@ int niceStep(double minFrames) {
     }
 }
 
-std::vector<double> openKeys(App& app) {
+std::vector<double> openKeys(App& app, const UiState& ui) {
     // Walking the params every frame is slow for a RotoPaint with thousands of strokes: cached
     // until an edit lands, the comp is swapped or the open panels change.
     static std::vector<double> cached;
-    static std::tuple<const void*, uint64_t, std::vector<std::string>> cachedFor;
-    std::tuple<const void*, uint64_t, std::vector<std::string>> key{app.comp.get(), app.compRevision(), {app.panels.begin(), app.panels.end()}};
+    // Roto option: only the selected shapes' keys
+    std::set<int> shapeSel;
+    if (ui.roto.timelineSelOnly && app.node(ui.roto.node))
+        for (auto& [i, p] : ui.roto.sel) shapeSel.insert(i);
+    static std::tuple<const void*, uint64_t, std::vector<std::string>, std::set<int>> cachedFor;
+    std::tuple<const void*, uint64_t, std::vector<std::string>, std::set<int>> key{app.comp.get(), app.compRevision(), {app.panels.begin(), app.panels.end()}, shapeSel};
     if (key == cachedFor) return cached;
     std::set<double> keys;
     std::function<void(const json&)> collect = [&](const json& v) {
@@ -277,10 +281,16 @@ std::vector<double> openKeys(App& app) {
             for (auto& e : v) collect(e);
         }
     };
-    for (auto& pn : app.panels)
-        if (Node* n = app.node(pn)) collect(n->params.data);
-    for(const auto& n:app.comp->nodes)
-        if(n->ui.value("dope_sheet",false) && std::find(app.panels.begin(),app.panels.end(),n->name)==app.panels.end())collect(n->params.data);
+    if (!shapeSel.empty()) {
+        const json& sh = app.node(ui.roto.node)->params.data.value("shapes", json::array());
+        for (int i : shapeSel)
+            if (i >= 0 && i < (int)sh.size()) collect(sh[i]);
+    } else {
+        for (auto& pn : app.panels)
+            if (Node* n = app.node(pn)) collect(n->params.data);
+        for(const auto& n:app.comp->nodes)
+            if(n->ui.value("dope_sheet",false) && std::find(app.panels.begin(),app.panels.end(),n->name)==app.panels.end())collect(n->params.data);
+    }
     cached.assign(keys.begin(), keys.end());
     cachedFor = std::move(key);
     return cached;
@@ -288,8 +298,12 @@ std::vector<double> openKeys(App& app) {
 
 }  // namespace
 
+namespace {
+float gAudioExtra = 0;  // the audio lanes' height (AudioTracks.cpp), as of the last timeline drawn
+}
+
 float timelineHeight() {
-    return std::round(76.f*theme().uiScale);
+    return std::round(76.f*theme().uiScale + gAudioExtra);
 }
 
 // Called before the dockspace each frame: the timeline's node keeps its height when the
@@ -355,6 +369,7 @@ void lockTimelineHeight() {
 }
 
 void drawTimeline(App& app, UiState& ui) {
+    gAudioExtra = audioLanesHeight(app, ui);  // audio lanes make it taller
     // floating: the same fixed height; under a maximized viewer: that plus its title bar
     const float H = timelineHeight();
     ImGui::SetNextWindowSizeConstraints(ImVec2(160, H), ImVec2(FLT_MAX, FLT_MAX));  // at least tall enough; taller when dragged
@@ -392,7 +407,7 @@ void drawTimeline(App& app, UiState& ui) {
             app.requestView();
         }
     };
-    const std::vector<double> keys = openKeys(app);
+    const std::vector<double> keys = openKeys(app, ui);
     const auto goToKey = [&](bool forward) {
         if (forward) {
             auto it = std::upper_bound(keys.begin(), keys.end(), (double)f);
@@ -903,6 +918,9 @@ void drawTimeline(App& app, UiState& ui) {
         ImGui::TextDisabled("%lld frames", (long long)visB - (long long)visA + 1);
         ImGui::EndPopup();
     }
+    // audio lanes, lined up with the ruler
+    if (gAudioExtra > 0)
+        drawAudioLanes(app, ui, origin, fieldW, r0.x, r0.x + rw, y2 + ImGui::GetFrameHeight() + st.ItemSpacing.y, first, last, margin);
     ImGui::End();
     ImGui::PopStyleColor(3);ImGui::PopStyleVar(3);ImGui::PopFont();
 }

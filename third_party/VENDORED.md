@@ -12,4 +12,5 @@
 | fonts | googlefonts/roboto-2 | 2.001047 (Regular, Medium; hinted TTF) | Apache-2.0 | the editor's typeface; LICENSE-Roboto.txt alongside |
 | vulkan | KhronosGroup/Vulkan-Headers | 1.3.275 (headers only) | Apache-2.0 / MIT | vulkan_core.h, vk_platform.h, vk_video; Vulkan itself is loaded at run time (vulkan-1.dll / libvulkan.so.1) |
 | ufbx | ufbx/ufbx | v0.21.3 (ufbx.h, ufbx.c, LICENSE) | MIT or public domain | FBX camera / point-cloud import for Scene3D (src/nodes/SceneImport.cpp) |
-| miniaudio | mackron/miniaudio | 0.11.22 (miniaudio.h, LICENSE) | public domain or MIT-0 | audio playback in the editor (src/ui/AudioPlayer.cpp); `miniaudio.c` is ours: the implementation with decoding / encoding / engine left out |
+| alembic | alembic/alembic | 1.8.9 (lib/Alembic: Abc, AbcCoreAbstract, AbcCoreOgawa, AbcGeom, Ogawa, Util; LICENSE.txt) | BSD-3 | .abc export (src/nodes/AbcExport.cpp). Tests, CMake files and HDF5 / layer / factory / collection / material cores left out; `Util/Config.h` written by hand; `<Windows.h>` lower-cased for the mingw cross-build (marked `[strata]`). Uses the Imath from the OpenEXR build. |
+| miniaudio | mackron/miniaudio | 0.11.22 | public domain or MIT-0 | decoding and playback in src/core/Audio.cpp and src/ui/AudioPlayer.cpp |

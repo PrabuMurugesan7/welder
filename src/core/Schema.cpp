@@ -162,7 +162,7 @@ std::vector<KnobDef> retimeKnobs(bool rife) {
 
 std::vector<KnobDef> maskKnobs() {
     // the classic bottom rows: mask [channel] invert, (un)premult by [channel] invert, mix
-    return {Div(""), Width(S("mask_channel", "mask", "A"), 110), Same(B("invert_mask", "invert", false)),
+    return {Div(""), Width(S("mask_channel", "mask", "auto"), 110), Same(B("invert_mask", "invert", false)),
             Same(B("fringe", "fringe", false)), F("mix", "mix", 1.0, 0, 1)};
 }
 // colour nodes also have "(un)premult by"
@@ -170,7 +170,7 @@ std::vector<KnobDef> colorMask(std::vector<KnobDef> k) {
     k.push_back(Div(""));
     k.push_back(Width(C("unpremult", "(un)premult by", "none", {"none", "A"}), 110));
     k.push_back(Same(B("invert_unpremult", "invert", false)));
-    k.push_back(Width(S("mask_channel", "mask", "A"), 110));
+    k.push_back(Width(S("mask_channel", "mask", "auto"), 110));
     k.push_back(Same(B("invert_mask", "invert", false)));
     k.push_back(Same(B("fringe", "fringe", false)));
     k.push_back(F("mix", "mix", 1.0, 0, 1));
@@ -209,6 +209,9 @@ std::vector<NodeDef> build() {
                  {File("file", "File"),
                   InfoRow("read_format", "Format"),
                   File("proxy", "Proxy"),
+                  [] { KnobDef k = Width(C("proxy_use", "Use proxy", "in proxy mode", {"in proxy mode", "never"}), 120); k.tip =
+                    "in proxy mode: the proxy file stands in while the project is in proxy mode (Ctrl+P). "
+                    "never: this Read always decodes its full file, so you can check it at full quality while the rest stays on proxies"; return k; }(),
                   InfoRow("proxy_format", "Proxy Format"),
                   Field(I("first", "Frame Range", 1, -100000, 100000), 64),
                   Same(Width(C("before", "", "hold", {"hold", "loop", "bounce", "black", "error"}), 74), true),
@@ -252,6 +255,10 @@ std::vector<NodeDef> build() {
                   S("before_render","Before Render",""),S("before_frame","Before Each Frame",""),S("after_frame","After Each Frame",""),S("after_render","After Render",""),S("render_progress","Render Progress",""),
                   S("context_key1","key1",""),S("context_value1","value1",""),S("context_key2","key2",""),S("context_value2","value2",""),
                   S("context_key3","key3",""),S("context_value3","value3",""),S("context_key4","key4",""),S("context_value4","value4",""),
+                  [] { KnobDef k = File("also_write", "also write"); k.tip =
+                    "A second output from the same render (an EXR sequence and a QuickTime, say). Its type comes from its extension, "
+                    "and its options show under the main file's"; return k; }(),
+                  Width(CS("also_colorspace", "its Output Transform", "default", {"default", "working"}), 200),
                   Div("@ext Options"),
                   When(B("deep", "deep", false,
                          "Writes the input's deep samples (DeepRead, DeepMerge, ScanlineRender ...) as a deep scanline EXR: "
@@ -289,6 +296,17 @@ std::vector<NodeDef> build() {
                        "@ext=mov|mkv|mp4 & codec=h.264|h.265"),
                   When(Tip(I("keyframes", "keyframe every", 0, 0, 600), "frames from one keyframe to the next; 0: about two seconds. "
                          "Smaller scrubs faster in editors, larger is smaller"), "@ext=mov|mkv|mp4 & codec=h.264|h.265"),
+                  // the also-write file's own options (#166); H.264 / H.265 encoder settings are shared with the main file's
+                  When(Div("also write: @ext2 Options"), "@ext2=exr|dpx|tif|tiff|png|mov|mxf|mkv|avi|mp4"),
+                  When(Width(C("also_datatype", "datatype", "half", {"half", "float"}), 90), "@ext2=exr"),
+                  When(Width(C("also_compression", "compression", "zip", {"none", "rle", "zips", "zip", "piz", "pxr24", "b44", "b44a", "dwaa", "dwab"}), 90), "@ext2=exr"),
+                  When(F("also_dwa_level", "dw compression level", 45, 0, 200), "@ext2=exr"),
+                  When(Width(C("also_bit_depth", "datatype", "default", {"default", "8", "10", "12", "16", "32 float"}), 90), "@ext2=dpx|tif|tiff|png"),
+                  When(Width(C("also_tiff_compression", "compression", "zip", {"none", "lzw", "zip", "packbits"}), 90), "@ext2=tif|tiff"),
+                  When(Width(C("also_codec", "codec", "prores 422 hq", {"prores 4444", "prores 4444 xq", "prores 422 hq", "prores 422",
+                    "prores 422 lt", "prores 422 proxy", "dnxhr 444", "dnxhr hqx", "dnxhr hq", "dnxhr sq", "dnxhr lb",
+                    "mjpeg", "mpeg4", "ffv1", "png", "h.264", "h.265"}), 160), "@ext2=mov|mxf|mkv|avi|mp4"),
+                  When(I("also_quality", "quality", 90, 1, 100), "@ext2=mov|mxf|mkv|avi|mp4"),
                   Div(""),
                   B("use_limit", "limit to range", false),
                   Same(EnableIf(Field(I("first", "", 1, -100000, 100000), 64), "use_limit=true"), true),
@@ -390,8 +408,15 @@ std::vector<NodeDef> build() {
                            Col4("color", "color", json::array({1, 1, 1, 1})), F("opacity", "opacity", 1, 0, 1),
                            Div("Transform"), XY("translate", "translate", json::array({0, 0}), -1000, 1000), F("rotate", "rotate", 0, -180, 180),
                            XY("scale", "scale", json::array({1, 1}), 0.1, 10), PickXY(XY("center", "center", "$center", 0, 4096)),
-                           C("operation", "operation", "over", {"over", "plus", "replace"})}),
-                 "Text over the background input (any TrueType font, Arial by default)."});
+                           Div("Outline"), F("outline", "outline width", 0, 0, 50, "Pixels around the letters (0: none)"),
+                           Col4("outline_color", "outline color", json::array({0, 0, 0, 1})),
+                           Div("Drop shadow"), B("shadow", "drop shadow", false), XY("shadow_offset", "offset", json::array({6, -6}), -100, 100),
+                           F("shadow_softness", "softness", 4, 0, 100), Col4("shadow_color", "shadow color", json::array({0, 0, 0, 0.6})),
+                           Div("Box"), B("box_bg", "box behind the text", false), F("box_margin", "margin", 12, 0, 200),
+                           Col4("box_color", "box color", json::array({0, 0, 0, 0.5})),
+                           Div("Output"), C("operation", "operation", "over", {"over", "under", "plus", "screen", "multiply", "replace"}),
+                           B("text_only", "text only (no background)", false, "Just the text, outline, shadow and box on transparent black, for compositing later")}),
+                 "Text over the background input (any TrueType font, Arial by default), with an outline, a drop shadow and a box behind it."});
     d.push_back({"Markup", "Draw",
                  {F("opacity", "opacity", 1, 0, 1)},
                  "Review notes over the picture: paint strokes, boxes, circles and text, drawn in the viewer while its panel is "
@@ -589,7 +614,7 @@ std::vector<NodeDef> build() {
                     "a degrain takes detail there too"),
                   I("sample_step", "sample every", 2, 1, 8),
                   Div("new grain"),
-                  Tip(S("mask_channel", "mask channel", "A"), "The mask input's channel: where the plate's own grain must not be used"),
+                  Tip(S("mask_channel", "mask channel", "auto"), "The mask input's channel: where the plate's own grain must not be used"),
                   Same(B("invert_mask", "invert", false)),
                   Tip(B("replace_changed", "also where the comp changed", false),
                       "New grain wherever the comp differs from the degrained plate (removed objects, moved elements)."),
@@ -890,7 +915,8 @@ std::vector<NodeDef> build() {
                   Width(C("boundary", "boundary", "pin edges", {"pin edges", "free"}), 110),
                   Width(C("filter", "filter", "cubic", {"impulse", "bilinear", "cubic", "lanczos4"}), 110)},
                  "Bends the image so source curves (A) land on destination curves (B). Draw curves with the roto tools; "
-                 "switch the panel between A and B to shape each."});
+                 "switch the panel between A and B to shape each. mask (optional): white warps, black stays put, soft "
+                 "edges warp part way."});
     d.push_back({"PowerRoto", "Draw", {},
                  "Roto with a fuller shape toolset: X-splines (smooth, corner or B-spline at each point), freehand and magnetic "
                  "freehand drawing that snaps to edges in the picture, magnetic and brush reshaping, snap points to edges, point "
@@ -925,8 +951,11 @@ std::vector<NodeDef> build() {
                  {C("screen_type", "screen type", "green", {"green", "blue"}),
                   F("red_weight", "red weight", 0.5, 0, 1), F("blue_green_weight", "blue/green weight", 0.5, 0, 1),
                   B("screen_subtraction", "screen subtraction", true), B("use_bkg_luminance", "use bkg luminance", false),
+                  [] { KnobDef k = B("hdr", "HDR", false); k.tip =
+                    "Measure pixels brighter than the screen relative to their brightness, so bright (over 1.0) highlights\n"
+                    "with a slight screen tint are not keyed out. Off: the classic difference"; return k; }(),
                   Pick("screen_color", "screen colour (no c input)", json::array({0, 1, 0, 1}), pickTip)},
-                 "Image-based keyer. Inputs: fg, c (clean plate, e.g. from IBKColour), bg (for bkg luminance)."});
+                 "Image-based keyer. Inputs: fg, c (clean plate, e.g. from IBKColour), bg (for bkg luminance), garbage and core mattes."});
     d.push_back({"ChromaKeyer", "Keyer",
                  {Pick("screen_color", "screen colour", json::array({0, 0, 0, 1}), pickTip),
                   F("tolerance", "tolerance", 0.15, 0, 1, "Colours this close to the screen are fully keyed"),
@@ -958,6 +987,28 @@ std::vector<NodeDef> build() {
                  {F("hue", "hue", 120, 0, 360), F("width", "width", 40, 0, 180), F("softness", "softness", 30, 0, 180),
                   F("sat_threshold", "saturation threshold", 0.1, 0, 1), B("invert", "invert", false)},
                  "Alpha from hue: 1 within width/2 degrees of the hue, falling off over the softness."});
+    d.push_back({"Qualifier", "Keyer",
+                 {Div("hue"), B("use_hue", "use hue", true), F("hue_center", "centre", 120, 0, 360, "Degrees: red 0, yellow 60, green 120, cyan 180, blue 240, magenta 300"),
+                  F("hue_width", "width", 60, 0, 360), F("hue_soft", "softness", 30, 0, 180),
+                  Div("saturation"), B("use_sat", "use saturation", true), XY("sat_range", "range", json::array({0.2, 1}), 0, 1),
+                  F("sat_soft", "softness", 0.1, 0, 1),
+                  Div("luma"), B("use_luma", "use luma", true), XY("luma_range", "range", json::array({0, 1}), 0, 4),
+                  F("luma_soft", "softness", 0.1, 0, 2),
+                  Div("output"), B("invert", "invert", false),
+                  [] { KnobDef k = C("output", "output", "alpha", {"alpha", "matte", "highlight"}); k.tip =
+                    "alpha: the picture with the matte in alpha; matte: the matte in grey; highlight: the selection in colour over a dim grey, to judge it"; return k; }()},
+                 "Selects by hue, saturation and luma ranges, each with a soft edge (a grading-style qualifier). The matte goes to alpha."});
+    d.push_back({"CurveKeyer", "Keyer",
+                 {{"hue_key", "hue", Knob::Curves,
+                   json::object({{"hue", json::array({json::array({0, 0}), json::array({1, 0}), json::array({2, 1}), json::array({3, 0}),
+                                                      json::array({4, 0}), json::array({5, 0})})}}),
+                   0, 6, {"hue"}, "Along the bottom: the hue (red 0, yellow 1, green 2, cyan 3, blue 4, magenta 5). Up: selected"},
+                  {"range_key", "saturation / luma", Knob::Curves,
+                   json::object({{"sat", json::array({json::array({0, 0}), json::array({0.15, 0}), json::array({0.3, 1}), json::array({1, 1})})},
+                                 {"luma", json::array({json::array({0, 1}), json::array({1, 1})})}}),
+                   0, 1, {"sat", "luma"}, "Along the bottom: saturation or luma, 0 to 1. Up: selected"},
+                  B("invert", "invert", false), C("output", "output", "alpha", {"alpha", "matte", "highlight"})},
+                 "A matte drawn as curves: how much of each hue, saturation and luma is selected (the three multiply)."});
     d.push_back({"Difference", "Keyer", {F("offset", "offset", 0, 0, 1), F("gain", "gain", 1, 0, 10)},
                  "Alpha = (|A - B| - offset) * gain. Inputs: B (clean plate or reference), A."});
     d.push_back({"Viewer", "Other",
@@ -1459,7 +1510,8 @@ std::vector<NodeDef> build() {
                  {Txt("set", "set", "One \"key = value\" a line, e.g. shot = sh010 or exr/lens = 35. A value that reads as JSON "
                                     "(a number, [1, 2], \"text\") keeps its type; anything else is text"),
                   Txt("remove", "remove", "One key a line; a trailing * removes every key starting with what comes before it")},
-                 "Sets or removes metadata on the frames passing through. Write puts it in EXR headers "
+                 "Sets or removes metadata on the frames passing through: one key = value a line (the viewer's Metadata "
+                 "window copies rows in that form: right-click or Ctrl+C). Write puts it in EXR headers "
                  "(exr/<name> as <name>); the viewer's Metadata window lists it."});
     d.push_back({"CopyMetadata", "Time",
                  {C("mode", "mode", "merge, meta wins", {"merge, meta wins", "merge, keep image's", "replace", "remove all"})},
@@ -1538,6 +1590,28 @@ std::vector<NodeDef> build() {
                                                                   "divide", "out", "stencil", "max", "min", "xor", "screen", "average"}),
                            S("B", "B channel", "A"), S("output", "output", "A")}),
                  "Combines one channel of A with one of B (union, intersect, stencil...) into the output channel."});
+    d.push_back({"ChannelOps", "Channel",
+                 [] {
+                     // the rows are drawn by the "chops_rows" info row (pickers, up / down); the params stay
+                     // knobs, hidden, for scripts, expressions and saved comps
+                     std::vector<KnobDef> k = {InfoRow("chops_rows", "")};
+                     for (int i = 1; i <= 6; ++i) {
+                         const std::string n = std::to_string(i);
+                         KnobDef op = C("op", "op", "none", {"none", "copy", "swap", "fill", "add", "multiply", "remove"});
+                         op.name = "op" + n;
+                         KnobDef fr = S("from", "from", "");
+                         fr.name = "from" + n;
+                         KnobDef to = S("to", "to", "");
+                         to.name = "to" + n;
+                         KnobDef am = F("amount", "amount", 1, 0, 1);
+                         am.name = "amount" + n;
+                         for (KnobDef* d : {&op, &fr, &to, &am}) k.push_back(When(*d, "@hidden"));
+                     }
+                     return k;
+                 }(),
+                 "Channel operations in one node, done top to bottom: copy (to = from), swap, fill (to = amount; made if missing), "
+                 "add (to += from x amount), multiply, remove (a channel, or a whole layer). From: R G B A, layer.channel, "
+                 "or A:<channel> for the A input (alpha from another image: copy A:A to A)."});
     d.push_back({"Remove", "Channel", {C("operation", "operation", "remove", {"remove", "keep"}), Ch("channels", "channels", "none")}, ""});
     // ---------------------------------------------------------------- Color
     d.push_back({"Grade", "Color",
@@ -1759,7 +1833,14 @@ std::vector<NodeDef> build() {
                            B("normalize", "normalize", false)}),
                  "Convolves with a small typed kernel (3 x 3, 5 x 5 ...): sharpen, emboss, edge filters."});
     d.push_back({"EdgeExtend", "Filter",
-                 {S("matte_channel", "matte channel", "A"), B("premultiplied", "input is premultiplied", true), F("size", "size", 50, 1, 500),
+                 {S("matte_channel", "matte channel", "A"), B("premultiplied", "input is premultiplied", true),
+                  [] { KnobDef k = C("mode", "mode", "smooth fill", {"edge colours", "smooth fill"}); k.tip =
+                    "edge colours: each pixel outside takes the colour of the nearest pixel inside, the edge's own colours carried\n"
+                    "straight out; smooth fill: the colours around spread out and blend (softer, averaged further out)"; return k; }(),
+                  F("size", "size", 50, 1, 500),
+                  F("erode", "erode", 0, 0, 50, "Take the colours this far inside the matte (px): a bright or spilled edge is replaced\n"
+                    "by the clean colours further in"),
+                  When(F("smooth", "smooth", 0, 0, 50, "Soften the carried colours (px), keeping the inside as it is"), "mode=edge colours"),
                   B("premultiply_output", "premultiply the result", false)},
                  "Carries the colour at a matte's edge outwards into the transparent area (clean edges for defocus, blur, despill)."});
     d.push_back({"Inpaint", "Filter",
@@ -1840,7 +1921,7 @@ std::vector<NodeDef> build() {
                   Same(Width(C("range_from", "range from", "B", {"B", "A"}), 56)),
                   Div("@card"), Ch("Achannels", "A channels", "rgba"), Ch("Bchannels", "B channels", "rgba"),
                   Ch("channels", "output", "rgba"), Ch("also_merge", "also merge", "none"),
-                  Div(""), Width(S("mask_channel", "mask", "A"), 110), Same(B("inject", "inject", false)),
+                  Div(""), Width(S("mask_channel", "mask", "auto"), 110), Same(B("inject", "inject", false)),
                   Same(B("invert_mask", "invert", false)), Same(B("fringe", "fringe", false)), F("mix", "mix", 1.0, 0, 1)},
                  "Inputs: B (main), A (merged on top), mask. Connecting A adds an A2 input."});
     d.push_back({"Premult", "Merge", withMask({Ch("channels", "channels", "rgb"), S("alpha", "by", "A")}), ""});
@@ -1848,7 +1929,7 @@ std::vector<NodeDef> build() {
     d.push_back({"Switch", "Merge", {I("which", "which", 0, 0, 10)}, ""});
     d.push_back({"Dissolve", "Merge", {F("which", "which", 0, 0, 1)}, ""});
     d.push_back({"KeyMix", "Merge",
-                 {Ch("channels", "channels", "all"), Width(S("mask_channel", "mask channel", "A"), 110),
+                 {Ch("channels", "channels", "all"), Width(S("mask_channel", "mask channel", "auto"), 110),
                   Same(B("invert_mask", "invert", false)), Width(C("bbox", "set bbox to", "union", {"union", "B", "A", "intersection"}), 110),
                   F("mix", "mix", 1, 0, 1)},
                  "A over B through the mask input's channel: B where the mask is 0, A where it is 1."});
@@ -1975,7 +2056,7 @@ std::vector<NodeDef> build() {
             if (x.type == "Transform") t = &x;
         std::vector<KnobDef> k = t ? t->knobs : std::vector<KnobDef>{};
         k.push_back(Div(""));
-        k.push_back(Width(S("mask_channel", "mask", "A"), 110));
+        k.push_back(Width(S("mask_channel", "mask", "auto"), 110));
         k.push_back(Same(B("invert_mask", "invert", false)));
         d.push_back({"TransformMasked", "Transform", k, "A Transform applied only where the mask input is (mixed back over the input elsewhere)."});
     }
@@ -2122,6 +2203,9 @@ std::vector<NodeDef> build() {
     d.push_back({"Scene3D", "3D",
                  {Width(C("camera_from", "camera", "auto", {"auto", "input", "imported"}), 100),
                   Same(Btn("scene3d_import", "import FBX / Alembic...", "Read a tracked camera and its points from an .fbx or .abc file into this node")),
+                  Same(Btn("abc_export", "export Alembic...",
+                           "Write the camera, the cards and the points (and any geometry feeding this node) to an .abc file, Y up, "
+                           "for Nuke, Maya, Houdini or Blender")),
                   InfoRow("scene3d", "scene"), Div("Imported camera"),
                   XYZ("translate", "translate", json::array({0, 0, 0}), -100, 100), XYZ("rotate", "rotate", json::array({0, 0, 0}), -180, 180),
                   C("rot_order", "rotation order", "ZXY", rotOrders), F("focal", "focal length", 50, 5, 300, "mm"),
@@ -2130,7 +2214,8 @@ std::vector<NodeDef> build() {
                   F("far", "far", 10000, 1, 1e6)},
                  "A tracked camera, its point cloud and named cards on the shot's surfaces. Connect a solved CameraTracker or a "
                  "Camera to 'cam', or import an FBX / Alembic camera. In the 3D viewer (Tab) select points (P), drag a card on "
-                 "their plane (C), and move it with W / E / R (L toggles world / local). Feed it to CardTransform's 'scene' input."});
+                 "their plane (C), and move it with W / E / R (L toggles world / local). Feed it to CardTransform's 'scene' input. "
+                 "export Alembic writes the camera, cards and points to an .abc file for other 3D apps."});
     d.push_back({"VanishingCamera", "3D",
                  {InfoRow("vanishcam", "camera"),
                   Div("Lines"),
@@ -2158,7 +2243,10 @@ std::vector<NodeDef> build() {
                   Div("Overlay"), B("show_grid", "ground grid", true), F("grid_size", "grid cell", 1, 0.01, 100, "scene units"),
                   Div("Export"),
                   Btn("vcam_camera", "Camera node", "A Camera node with this camera baked in (for export, or to animate from)"),
-                  Same(Btn("vcam_scene3d", "Scene3D with a floor card", "A Scene3D on this camera with a card lying on the ground at the origin"))},
+                  Same(Btn("vcam_scene3d", "Scene3D with a floor card", "A Scene3D on this camera with a card lying on the ground at the origin")),
+                  Btn("abc_export", "Alembic (.abc)...",
+                      "Write this camera, with the cards and points of every Scene3D built on it, to an .abc file (Y up) for Nuke, "
+                      "Maya, Houdini or Blender")},
                  "A camera solved from lines drawn on a still along the scene's axes - floor edges, a building's corners. Drag lines in "
                  "the viewer (red X, green Y up, blue Z), drag the origin cross onto the ground, set the scale. Feed it to Scene3D's cam input, "
                  "Card3D or ScanlineRender like a Camera."});
@@ -2458,7 +2546,7 @@ std::vector<NodeDef> build() {
                  "Maps the four 'from' corners onto the four 'to' corners (bottom-left first, counter-clockwise)."});
     d.push_back({"Position", "Transform", {XY("translate", "translate", json::array({0, 0}), -1000, 1000)}, ""});
     d.push_back({"Reformat", "Transform",
-                 {Width(C("type", "type", "to format", {"to format", "to box", "scale"}), 110),
+                 {Width(C("type", "type", "to format", {"to format", "to box", "scale", "to input"}), 110),
                   When(Fmt("format", "output format"), "type=to format"),
                   When(Field(F("box_width", "width/height", 1920, 1, 16384), 70), "type=to box"),
                   When(Same(Field(F("box_height", "", 1080, 1, 16384), 70), true), "type=to box"),
@@ -2471,7 +2559,7 @@ std::vector<NodeDef> build() {
                   Width(C("filter", "filter", "cubic", {"impulse", "cubic", "keys", "simon", "rifman", "mitchell", "parzen", "notch",
                                                          "lanczos4", "lanczos6", "sinc4", "bilinear"}), 110),
                   Same(B("clamp", "clamp", false))},
-                 ""});
+                 "Changes the image's format: to a format, a box, a scale, or (to input) the format of the image on the ref input."});
     d.push_back({"LensDistortion", "Transform",
                  {C("mode", "mode", "undistort", {"undistort", "redistort"}), C("output", "output", "image", {"image", "stmap"}),
                   F("k1", "k1", 0, -0.5, 0.5, "radial: negative = barrel, positive = pincushion"), F("k2", "k2", 0, -0.5, 0.5),

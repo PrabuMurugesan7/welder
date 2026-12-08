@@ -192,7 +192,7 @@ void drawProjectPanel(App& app, UiState& ui, bool* keepOpen) {
         char tmp[1024];
         std::strncpy(tmp, buf.c_str(), sizeof(tmp) - 1);
         tmp[sizeof(tmp) - 1] = 0;
-        ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x);
+        ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x - ImGui::GetFontSize() * 4.5f);
         ImGui::InputTextWithHint("##pdir", "(the comp's folder)", tmp, sizeof(tmp));
         buf = tmp;
         if (ImGui::IsItemDeactivatedAfterEdit()) {
@@ -200,6 +200,11 @@ void drawProjectPanel(App& app, UiState& ui, bool* keepOpen) {
             projectEdit(app, [v](Comp& cc) { cc.project.projectDir = v; });
         }
         if (ImGui::IsItemHovered()) ImGui::SetTooltip("Relative file paths in Read and Write nodes resolve against this folder.");
+        ImGui::SameLine();
+        if (ImGui::SmallButton("browse##pdir"))  // #166
+            openFolderDialog(ui, "Project directory", [&app](const std::string& d) {
+                projectEdit(app, [d](Comp& cc) { cc.project.projectDir = d; });
+            });
     }
 
     ImGui::SeparatorText("audio");
@@ -251,6 +256,61 @@ void drawProjectPanel(App& app, UiState& ui, bool* keepOpen) {
             }
         }
     }
+    ImGui::SeparatorText("context variables");
+    ImGui::PushID("ctxvars");  // its rows' ids (0, 1 ... + "x") are the audio rows' too (#166)
+    {
+        ImGui::TextDisabled("${name} in file paths: these, then comp, version, user, date, project");
+        if (ImGui::IsItemHovered())
+            ImGui::SetTooltip("Write /shots/${shot}/comp/${shot}_v${version}.####.exr and it follows the shot and the comp's version.\n"
+                              "The environment's WELDER_<NAME> (WELDER_SHOT...) wins over a value set here, so a pipeline can set them.\n"
+                              "Built in: comp (the script's name), version (its v###), user, date (YYYYMMDD), project (its name).");
+        std::vector<std::pair<std::string, std::string>> vars(c.project.vars.begin(), c.project.vars.end());
+        int row = 0;
+        for (auto& [k, v] : vars) {
+            ImGui::PushID(row++);
+            char kb[64], vb[512];
+            std::snprintf(kb, sizeof kb, "%s", k.c_str());
+            std::snprintf(vb, sizeof vb, "%s", v.c_str());
+            ImGui::SetNextItemWidth(110);
+            ImGui::InputText("##k", kb, sizeof kb, ImGuiInputTextFlags_CharsNoBlank);
+            if (ImGui::IsItemDeactivatedAfterEdit()) {
+                const std::string ok = k, nk = kb, val = v;
+                projectEdit(app, [ok, nk, val](Comp& cc) {
+                    cc.project.vars.erase(ok);
+                    if (!nk.empty()) cc.project.vars[nk] = val;
+                });
+            }
+            ImGui::SameLine();
+            ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x - 28);
+            ImGui::InputText("##v", vb, sizeof vb);
+            if (ImGui::IsItemDeactivatedAfterEdit()) {
+                const std::string key = k, val = vb;
+                projectEdit(app, [key, val](Comp& cc) { cc.project.vars[key] = val; });
+            }
+            ImGui::SameLine();
+            if (ImGui::SmallButton("x")) {
+                const std::string key = k;
+                projectEdit(app, [key](Comp& cc) { cc.project.vars.erase(key); });
+            }
+            ImGui::PopID();
+        }
+        if (ImGui::SmallButton("+ variable")) {
+            std::string nk = "shot";
+            for (int i = 2; c.project.vars.count(nk); ++i) nk = "var" + std::to_string(i);
+            projectEdit(app, [nk](Comp& cc) { cc.project.vars[nk] = ""; });
+        }
+    }
+    ImGui::PopID();
+
+    ImGui::SeparatorText("edit mode");
+    ImGui::PushID("editmode");
+    drawEditSection(app, ui);
+    ImGui::PopID();
+
+    ImGui::SeparatorText("audio");
+    ImGui::PushID("audio");
+    drawAudioSection(app, ui);
+    ImGui::PopID();
 
     ImGui::SeparatorText("color (OpenColorIO)");
     {

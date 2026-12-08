@@ -23,6 +23,7 @@
 #include "nodes/GeoExchange.h"
 #include "nodes/Scene3D.h"
 #include "nodes/SceneImport.h"
+#include "nodes/AbcExport.h"
 #include "nodes/MLNodes.h"
 #include "nodes/TrackMaskScene.h"
 #include "nodes/NodeUtils.h"
@@ -51,6 +52,34 @@ json slateTexts(Node* n);  // nodes/SlateNode.cpp
 namespace strata::ui {
 
 ImFont* timelineReferenceFont();
+bool exportAlembicTo(App& app, Node* n, const std::string& path0) {
+    if (!n || !app.comp) return false;
+    const std::string name = n->name;
+    std::string path = path0;
+    if (path.size() < 4 || path.substr(path.size() - 4) != ".abc") path += ".abc";
+    Comp& comp = *app.comp;
+    abcexport::Scene s = abcexport::gather(comp, abcexport::exportRoots(comp, n), comp.firstFrame, comp.lastFrame, &app.uiEngine());
+    if (s.cameras.empty() && s.meshes.empty() && s.points.empty()) {
+        app.message(name + ": nothing 3D to export");
+        return false;
+    }
+    std::string err;
+    if (!abcexport::write(path, s, &err)) {
+        app.message(name + ": " + err);
+        return false;
+    }
+    app.message(name + ": wrote " + path + " (" + s.summary() + ", Y up)");
+    return true;
+}
+
+void exportAlembic(App& app, UiState& ui, Node* n) {
+    if (!n) return;
+    const std::string name = n->name;
+    App* a = &app;
+    openFileDialog(ui, "Export Alembic (.abc)", true, {".abc"}, [a, name](const std::string& path) {
+        if (Node* x = a->node(name)) exportAlembicTo(*a, x, path);
+    });
+}
 
 ImVec2 gTestKnobPos(-1, -1);  // STRATA_TEST_ALTKEY: the knob's value box on screen
 
@@ -205,6 +234,7 @@ struct Ctx {
     Node* node;
     double frame;
     Format fmt;
+    std::string wideText{};  // a text field's whole value to show under its row (Ctrl+double-click)
 };
 
 std::vector<double> defaults(const KnobDef& k, int n, const Format& f) {
@@ -1019,7 +1049,11 @@ void numericKnob(Ctx& c, const KnobDef& k) {
         kit::altClickItem();
         startGesture();
         ImGui::SameLine();
-        float rest = avail - ImGui::GetFrameHeight() * 2 - 30 - ImGui::GetStyle().ItemSpacing.x * 2;  // room for "1|4" and the pipette
+        // what's left after the swatch, the "1|4" button and the pipette (measured: the key button
+        // then lines up with the other rows', #108)
+        const float sp = ImGui::GetStyle().ItemSpacing.x;
+        const float small = ImGui::CalcTextSize("4").x + ImGui::GetStyle().FramePadding.x * 2;
+        float rest = avail - ImGui::GetFrameHeight() * 2 - small - sp * 3;
         if (split) {
             const float componentWidth=std::max(20.f,(rest-3*ImGui::GetStyle().ItemSpacing.x)/4);
             for(int i=0;i<4;++i){
@@ -1030,12 +1064,13 @@ void numericKnob(Ctx& c, const KnobDef& k) {
             }
         } else {
             double fv = col[0];
-            const float fw = std::round(ImGui::GetFontSize() * 4.6f);
+            // the value field gives way when the panel is narrow, so the row ends where the others do
+            const float fw = std::max(36.0f, std::min(std::round(ImGui::GetFontSize() * 4.6f), rest - sp - 40));
             if (kit::valueField("##v", &fv, fw, nullptr, false, dragSpeed)) commit(-1, fv);
             startGesture();
             ImGui::SameLine();
             double sv = fv;
-            if (kit::tickSlider("##s", &sv, k.lo, k.hi, std::max(30.0f, rest - fw - 8))) commit(-1, sv);
+            if (kit::tickSlider("##s", &sv, k.lo, k.hi, std::max(20.0f, rest - fw - sp))) commit(-1, sv);
             startGesture();
         }
         ImGui::SameLine();
@@ -1116,11 +1151,27 @@ void stringEdit(Ctx& c, const KnobDef& k, const std::string& curVal, float width
     ImGui::SetNextItemWidth(width);
     bool enter = ImGui::InputText("##t", tmp, sizeof(tmp), ImGuiInputTextFlags_EnterReturnsTrue);
     buf = tmp;
+    // Ctrl+double-click: the whole value (a long file path) shown in full under the field, wrapped;
+    // again to fold it. Hovering a field too narrow for its text shows it whole.
+    static std::set<std::string> wide;
+    const std::string wkey = c.node->name + "/" + k.name;
+    const bool clipped = ImGui::CalcTextSize(curVal.c_str()).x > width - ImGui::GetStyle().FramePadding.x * 2;
+    if (ImGui::IsItemHovered() && ImGui::GetIO().KeyCtrl && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) {
+        if (!wide.erase(wkey)) wide.insert(wkey);
+        ImGui::ClearActiveID();
+    } else if (ImGui::IsItemHovered() && !ImGui::IsItemActive() && clipped && !wide.count(wkey))
+        ImGui::SetTooltip("%s\n(Ctrl+double-click: show it in full)", curVal.c_str());
+    std::string edited = curVal;
+    if (kit::textMenu(edited)) {
+        buf = edited;
+        enter = true;
+    }
     if ((enter || ImGui::IsItemDeactivatedAfterEdit()) && buf != curVal) {
         c.app.checkpoint();
         std::string val = buf;
         change(c, k.name, [val](json& j) { j = val; });
     }
+    if (wide.count(wkey)) c.wideText = curVal;  // drawn under the row, after its buttons
 }
 
 // Multi-line text (applied when the field loses focus).
@@ -1133,7 +1184,10 @@ void textEdit(Ctx& c, const KnobDef& k, const std::string& curVal, float width) 
     ImGui::InputTextMultiline("##txt", tmp.data(), tmp.size(), ImVec2(width, ImGui::GetTextLineHeight() * 8),
                               ImGuiInputTextFlags_AllowTabInput);
     buf = tmp.data();
-    if (ImGui::IsItemDeactivatedAfterEdit() && buf != curVal) {
+    std::string edited = curVal;
+    const bool menu = kit::textMenu(edited);
+    if (menu) buf = edited;
+    if ((menu || ImGui::IsItemDeactivatedAfterEdit()) && buf != curVal) {
         c.app.checkpoint();
         std::string val = buf;
         change(c, k.name, [val](json& j) { j = val; });
@@ -1401,7 +1455,7 @@ void ocioKnob(Ctx& c, const KnobDef& k, float avail) {
 bool condOk(const Node* n, const std::string& cond);
 // Named lookup curves (ColorLookup, HueCorrect, AddMix...): a list of the curves to pick from, and a
 // graph: click on the curve to add a point, drag points, double-click a point to delete it.
-void curvesKnob(Ctx& c, const KnobDef& k, float avail) {
+void rangeCurvesKnob(Ctx& c, const KnobDef& k, float avail) {
     const bool ranges = c.node->type == "ColorCorrect" && k.name == "lookup";
     struct State {
         std::string sel;
@@ -1671,6 +1725,349 @@ void curvesKnob(Ctx& c, const KnobDef& k, float avail) {
         if (derived) ImGui::SetTooltip("Midtone is derived: 1 - shadow - highlight. Edit those curves to change it.");
         else ImGui::SetTooltip("%s  x %.3f  y %.3f\nclick: add / drag a point, double-click: delete\nshift-drag: sideways, ctrl-drag: up / down",
                           stt.sel.c_str(), x, y);
+    }
+    (void)avail;
+}
+
+void curvesKnob(Ctx& c, const KnobDef& k, float avail) {
+    if (c.node->type == "ColorCorrect" && k.name == "lookup") return rangeCurvesKnob(c, k, avail);
+    struct State {
+        std::string sel;
+        int drag = -1;
+        bool dragging = false;
+        json working;
+        std::set<std::string> hidden;
+        bool big = false;  // double-click off the curve: the graph enlarged
+        std::set<int> pick;  // the selected curve's selected points (#166: several move together)
+        bool boxing = false;  // a drag off the curve: a box selecting the points in it
+        ImVec2 boxFrom;
+        json dragFrom;  // the points as the drag started
+        ImVec2 mouseFrom;
+    };
+    static std::map<std::string, State> states;
+    State& stt = states[c.node->name + "/" + k.name];
+    const json* pv = findParam(c.node, k.name);
+    json val = stt.dragging ? stt.working : (pv && pv->is_object() ? *pv : k.def);
+    if (!val.is_object()) val = json::object();
+    auto curveOf = [&](const std::string& n) -> json {
+        if (val.contains(n) && val[n].is_array()) return val[n];
+        if (k.def.is_object() && k.def.contains(n)) return k.def[n];
+        return json::array({json::array({k.lo, k.lo}), json::array({k.hi, k.hi})});
+    };
+    if (stt.sel.empty() || std::find(k.options.begin(), k.options.end(), stt.sel) == k.options.end())
+        stt.sel = k.options.empty() ? "" : k.options[0];
+    const double period = c.node->type == "HueCorrect" ? k.hi - k.lo : 0;
+    auto curveColour = [](const std::string& n) -> ImU32 {
+        std::string l = n;
+        for (auto& ch : l) ch = (char)std::tolower((unsigned char)ch);
+        if (l == "red" || l == "r" || l.find("r_") == 0 || l.find("red") != std::string::npos) return IM_COL32(230, 80, 80, 255);
+        if (l == "green" || l == "g" || l.find("green") != std::string::npos) return IM_COL32(90, 200, 90, 255);
+        if (l == "blue" || l == "b" || l.find("blue") != std::string::npos) return IM_COL32(100, 130, 240, 255);
+        if (l == "alpha" || l == "a") return IM_COL32(200, 200, 200, 255);
+        if (l.find("sat") != std::string::npos) return IM_COL32(220, 180, 60, 255);
+        if (l.find("lum") != std::string::npos) return IM_COL32(240, 240, 240, 255);
+        return IM_COL32(230, 230, 230, 255);
+    };
+    ImGui::NewLine();
+    // the curve list
+    const float listW = 90;
+    ImGui::BeginGroup();
+    for (auto& n : k.options) {
+        ImGui::PushID(n.c_str());
+        bool vis = !stt.hidden.count(n);
+        if (ImGui::Checkbox("##vis", &vis)) {
+            if (vis) stt.hidden.erase(n);
+            else stt.hidden.insert(n);
+        }
+        ImGui::SameLine();
+        ImGui::PushStyleColor(ImGuiCol_Text, curveColour(n));
+        if (ImGui::Selectable(n.c_str(), stt.sel == n, 0, ImVec2(listW - 30, 0)) && stt.sel != n) {
+            stt.sel = n;
+            stt.pick.clear();
+        }
+        ImGui::PopStyleColor();
+        ImGui::PopID();
+    }
+    if (ImGui::SmallButton("reset")) {
+        c.app.checkpoint();
+        std::string s = stt.sel;
+        json d = k.def.is_object() && k.def.contains(s) ? k.def[s] : json();
+        change(c, k.name, [s, d, def = k.def](json& j) {
+            if (!j.is_object()) j = def.is_object() ? def : json::object();
+            if (d.is_null()) j.erase(s);
+            else j[s] = d;
+        });
+    }
+    if (ImGui::IsItemHovered()) ImGui::SetTooltip("reset the selected curve");
+    ImGui::EndGroup();
+    ImGui::SameLine();
+    // the graph
+    const float w = std::max(120.0f, ImGui::GetContentRegionAvail().x - 4);
+    const float h = stt.big ? std::clamp(w * 1.0f, 320.0f, 720.0f) : std::clamp(w * 0.6f, 140.0f, 260.0f);
+    ImVec2 p0 = ImGui::GetCursorScreenPos();
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    double ylo = std::min(0.0, k.lo), yhi = std::max(1.0, k.hi);
+    if (c.node->type == "HueCorrect") ylo = 0, yhi = 2;
+    for (auto& n : k.options)
+        for (auto& p : curveOf(n))
+            if (p.is_array() && p.size() >= 2 && p[1].is_number()) {
+                ylo = std::min(ylo, p[1].get<double>());
+                yhi = std::max(yhi, p[1].get<double>());
+            }
+    const double pad = (yhi - ylo) * 0.05;
+    ylo -= pad;
+    yhi += pad;
+    auto toS = [&](double x, double y) {
+        return ImVec2(p0.x + (float)((x - k.lo) / (k.hi - k.lo) * w), p0.y + h - (float)((y - ylo) / (yhi - ylo) * h));
+    };
+    auto fromS = [&](ImVec2 s, double& x, double& y) {
+        x = k.lo + (s.x - p0.x) / w * (k.hi - k.lo);
+        y = ylo + (p0.y + h - s.y) / h * (yhi - ylo);
+    };
+    dl->AddRectFilled(p0, ImVec2(p0.x + w, p0.y + h), IM_COL32(32, 32, 32, 255));
+    if (c.node->type == "HueCorrect") {  // the hues along the bottom
+        for (int i = 0; i < 60; ++i) {
+            auto hue = [](float t) {
+                float r = std::clamp(std::fabs(t * 6 - 3) - 1, 0.0f, 1.0f), g = std::clamp(2 - std::fabs(t * 6 - 2), 0.0f, 1.0f),
+                      b = std::clamp(2 - std::fabs(t * 6 - 4), 0.0f, 1.0f);
+                return IM_COL32((int)(r * 200), (int)(g * 200), (int)(b * 200), 255);
+            };
+            dl->AddRectFilledMultiColor(ImVec2(p0.x + w * i / 60, p0.y + h - 6), ImVec2(p0.x + w * (i + 1) / 60, p0.y + h), hue(i / 60.0f),
+                                        hue((i + 1) / 60.0f), hue((i + 1) / 60.0f), hue(i / 60.0f));
+        }
+    }
+    for (int g = 0; g <= 4; ++g) {  // grid
+        const float gx = p0.x + w * g / 4, gy = p0.y + h * g / 4;
+        dl->AddLine(ImVec2(gx, p0.y), ImVec2(gx, p0.y + h), IM_COL32(55, 55, 55, 255));
+        dl->AddLine(ImVec2(p0.x, gy), ImVec2(p0.x + w, gy), IM_COL32(55, 55, 55, 255));
+    }
+    {  // y = 0 and y = 1
+        ImVec2 a = toS(k.lo, 0), b = toS(k.hi, 0);
+        dl->AddLine(a, b, IM_COL32(80, 80, 80, 255));
+        a = toS(k.lo, 1), b = toS(k.hi, 1);
+        dl->AddLine(a, b, IM_COL32(70, 70, 70, 255));
+    }
+    auto drawCurve = [&](const std::string& n, bool selected) {
+        LookupCurve cv = LookupCurve::fromJson(curveOf(n), {}, period);
+        ImU32 col = curveColour(n);
+        if (!selected) col = (col & 0x00ffffff) | 0x70000000;
+        ImVec2 prev;
+        for (int i = 0; i <= 200; ++i) {
+            const double x = k.lo + (k.hi - k.lo) * i / 200.0;
+            ImVec2 s = toS(x, cv.pts.empty() ? x : cv.eval(x));
+            s.y = std::clamp(s.y, p0.y - 2, p0.y + h + 2);
+            if (i) dl->AddLine(prev, s, col, selected ? 2.0f : 1.0f);
+            prev = s;
+        }
+        if (selected)  // the points: smooth round, cusp square, flat a diamond; the picked ones ringed
+            for (int i = 0; i < (int)cv.pts.size(); ++i) {
+                const ImVec2 q = toS(cv.pts[i].first, cv.pts[i].second);
+                const int kd = cv.kind(i);
+                const bool on = stt.pick.count(i) > 0;
+                const ImU32 fill = on ? IM_COL32(255, 255, 255, 255) : col;
+                if (kd == kCurveCusp) dl->AddRectFilled(ImVec2(q.x - 3.5f, q.y - 3.5f), ImVec2(q.x + 3.5f, q.y + 3.5f), fill);
+                else if (kd == kCurveFlat) dl->AddQuadFilled(ImVec2(q.x, q.y - 5), ImVec2(q.x + 5, q.y), ImVec2(q.x, q.y + 5), ImVec2(q.x - 5, q.y), fill);
+                else dl->AddCircleFilled(q, 4, fill);
+                if (on) dl->AddCircle(q, 7, IM_COL32(255, 255, 255, 200), 0, 1.5f);
+            }
+    };
+    dl->PushClipRect(p0, ImVec2(p0.x + w, p0.y + h), true);
+    for (auto& n : k.options)
+        if (n != stt.sel && !stt.hidden.count(n)) drawCurve(n, false);
+    if (!stt.sel.empty()) drawCurve(stt.sel, true);
+    dl->PopClipRect();
+    dl->AddRect(p0, ImVec2(p0.x + w, p0.y + h), IM_COL32(15, 15, 15, 255));
+    ImGui::InvisibleButton("##graph", ImVec2(w, h), ImGuiButtonFlags_MouseButtonLeft | ImGuiButtonFlags_MouseButtonRight);
+    const ImVec2 m = ImGui::GetIO().MousePos;
+    const bool shift = ImGui::GetIO().KeyShift, ctrl = ImGui::GetIO().KeyCtrl;
+    json pts = curveOf(stt.sel);
+    auto px = [&](const json& p) { return p[0].get<double>(); };
+    auto py = [&](const json& p) { return p[1].get<double>(); };
+    auto byX = [](const json& a, const json& b) { return a[0].get<double>() < b[0].get<double>(); };
+    std::sort(pts.begin(), pts.end(), byX);
+    for (auto it = stt.pick.begin(); it != stt.pick.end();)  // (points gone: undo, reset)
+        it = *it < (int)pts.size() ? std::next(it) : stt.pick.erase(it);
+    auto nearest = [&]() {
+        int best = -1;
+        float bd = 8 * 8;
+        for (int i = 0; i < (int)pts.size(); ++i) {
+            ImVec2 s = toS(px(pts[i]), py(pts[i]));
+            float d = (s.x - m.x) * (s.x - m.x) + (s.y - m.y) * (s.y - m.y);
+            if (d < bd) bd = d, best = i;
+        }
+        return best;
+    };
+    auto commit = [&](json np) {
+        std::sort(np.begin(), np.end(), [](const json& a, const json& b) { return a[0].get<double>() < b[0].get<double>(); });
+        std::string s = stt.sel;
+        json def = k.def;
+        val[s] = np;
+        change(c, k.name, [s, np, def](json& j) {
+            if (!j.is_object()) j = def.is_object() ? def : json::object();
+            j[s] = np;
+        });
+    };
+    auto removePicked = [&]() {
+        if (stt.pick.empty() || pts.size() - stt.pick.size() < 1) return;
+        c.app.checkpoint();
+        json np = json::array();
+        for (int i = 0; i < (int)pts.size(); ++i)
+            if (!stt.pick.count(i)) np.push_back(pts[i]);
+        stt.pick.clear();
+        pts = np;
+        commit(np);
+    };
+    auto setKind = [&](int kind) {
+        if (stt.pick.empty()) return;
+        c.app.checkpoint();
+        json np = pts;
+        for (int i : stt.pick) {
+            json q = json::array({px(np[i]), py(np[i])});
+            if (kind != kCurveSmooth) q.push_back(curvePointKindName(kind));
+            np[i] = q;
+        }
+        pts = np;
+        commit(np);
+    };
+    const bool hov = ImGui::IsItemHovered();
+    if (hov) ImGui::SetItemTooltip("%s  click a point: pick it, Shift+click: add / take it out, drag off the curve: box-pick\n"
+                                   "click on the curve: add a point there, Ctrl+click: add one where you click\n"
+                                   "drag: move the picked points (Shift: sideways, Ctrl: up / down only)\n"
+                                   "double-click a point or Delete: remove, right-click: smooth / cusp / flat\n"
+                                   "double-click elsewhere: %s the graph",
+                                   stt.sel.c_str(), stt.big ? "shrink" : "enlarge");
+    if (hov && ImGui::IsMouseDoubleClicked(0)) {
+        int i = nearest();
+        if (i < 0) stt.big = !stt.big;  // off the curve: enlarge / shrink
+        else if (pts.size() > 1) {
+            if (!stt.pick.count(i)) stt.pick = {i};
+            removePicked();
+        }
+        stt.drag = -1;
+        stt.dragging = false;
+        stt.boxing = false;
+    } else if (ImGui::IsItemActivated() && ImGui::IsMouseClicked(0)) {
+        int i = nearest();
+        if (i >= 0) {
+            if (shift) {
+                if (!stt.pick.erase(i)) stt.pick.insert(i);
+            } else if (!stt.pick.count(i)) stt.pick = {i};
+        } else {
+            double x, y;
+            fromS(m, x, y);
+            LookupCurve cv = LookupCurve::fromJson(pts, {}, period);
+            const double cy = cv.pts.empty() ? x : cv.eval(x);
+            const bool onCurve = std::fabs(toS(x, cy).y - m.y) < 8;
+            if (onCurve || ctrl) {  // a new point: on the curve, or with Ctrl where clicked
+                c.app.checkpoint();
+                if (onCurve) y = cy;
+                pts.push_back(json::array({x, y}));
+                std::sort(pts.begin(), pts.end(), byX);
+                commit(pts);
+                for (int q = 0; q < (int)pts.size(); ++q)
+                    if (px(pts[q]) == x) i = q;
+                stt.pick = {i};
+            } else {  // a box picking the points inside it
+                stt.boxing = true;
+                stt.boxFrom = m;
+                if (!shift) stt.pick.clear();
+            }
+        }
+        if (i >= 0 && stt.pick.count(i)) {
+            c.app.checkpoint();
+            stt.drag = i;
+            stt.dragging = true;
+            stt.dragFrom = pts;
+            stt.mouseFrom = m;
+            stt.working = val;
+            stt.working[stt.sel] = pts;
+        }
+    }
+    if (ImGui::IsItemActive() && stt.boxing) {
+        const ImVec2 a(std::min(stt.boxFrom.x, m.x), std::min(stt.boxFrom.y, m.y)), b(std::max(stt.boxFrom.x, m.x), std::max(stt.boxFrom.y, m.y));
+        dl->AddRectFilled(a, b, IM_COL32(120, 160, 230, 40));
+        dl->AddRect(a, b, IM_COL32(120, 160, 230, 160));
+    }
+    if (ImGui::IsItemActive() && stt.dragging && stt.drag >= 0 && ImGui::IsMouseDragging(0, 0)) {
+        const json& from = stt.dragFrom;
+        double x0, y0, x1, y1;
+        fromS(stt.mouseFrom, x0, y0);
+        fromS(m, x1, y1);
+        double dx = shift && !ctrl ? x1 - x0 : ctrl ? 0.0 : x1 - x0, dy = shift && !ctrl ? 0.0 : y1 - y0;
+        // the picked points move together, kept between the points that stay put
+        const int n = (int)from.size();
+        for (int i : stt.pick) {
+            if (i >= n) continue;
+            int l = i - 1, r = i + 1;
+            while (l >= 0 && stt.pick.count(l)) --l;
+            while (r < n && stt.pick.count(r)) ++r;
+            const double lo = l >= 0 ? px(from[l]) + 1e-4 : (period > 0 ? k.lo : -1e9);
+            const double hi = r < n ? px(from[r]) - 1e-4 : (period > 0 ? k.hi : 1e9);
+            dx = std::clamp(dx, lo - px(from[i]), hi - px(from[i]));
+        }
+        json wp = from;
+        for (int i : stt.pick)
+            if (i < n) {
+                wp[i][0] = px(from[i]) + dx;
+                wp[i][1] = py(from[i]) + dy;
+            }
+        stt.working[stt.sel] = wp;
+        std::string s = stt.sel;
+        json def = k.def;
+        change(c, k.name, [s, wp, def](json& j) {
+            if (!j.is_object()) j = def.is_object() ? def : json::object();
+            j[s] = wp;
+        });
+    }
+    if (ImGui::IsItemDeactivated()) {
+        if (stt.boxing) {
+            const ImVec2 a(std::min(stt.boxFrom.x, m.x), std::min(stt.boxFrom.y, m.y)), b(std::max(stt.boxFrom.x, m.x), std::max(stt.boxFrom.y, m.y));
+            for (int i = 0; i < (int)pts.size(); ++i) {
+                const ImVec2 q = toS(px(pts[i]), py(pts[i]));
+                if (q.x >= a.x && q.x <= b.x && q.y >= a.y && q.y <= b.y) stt.pick.insert(i);
+            }
+        }
+        stt.boxing = false;
+        stt.dragging = false;
+        stt.drag = -1;
+    }
+    if (hov && (ImGui::IsKeyPressed(ImGuiKey_Delete) || ImGui::IsKeyPressed(ImGuiKey_Backspace)) && !ImGui::GetIO().WantTextInput)
+        removePicked();
+    if (hov && ImGui::IsKeyPressed(ImGuiKey_A) && ctrl) {
+        stt.pick.clear();
+        for (int i = 0; i < (int)pts.size(); ++i) stt.pick.insert(i);
+    }
+    // right-click: how the curve passes through the picked points
+    const std::string menuId = "##curvemenu" + k.name;
+    if (hov && ImGui::IsMouseClicked(1)) {
+        const int i = nearest();
+        if (i >= 0 && !stt.pick.count(i)) stt.pick = {i};
+        ImGui::OpenPopup(menuId.c_str());
+    }
+    if (ImGui::BeginPopup(menuId.c_str())) {
+        const bool any = !stt.pick.empty();
+        ImGui::TextDisabled("%zu point%s picked", stt.pick.size(), stt.pick.size() == 1 ? "" : "s");
+        if (ImGui::MenuItem("smooth", nullptr, false, any)) setKind(kCurveSmooth);
+        if (ImGui::MenuItem("cusp (corner)", nullptr, false, any)) setKind(kCurveCusp);
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("The curve runs straight into the point from each side");
+        if (ImGui::MenuItem("flat", nullptr, false, any)) setKind(kCurveFlat);
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Level through the point: the edge of a plateau, with no overshoot");
+        ImGui::Separator();
+        if (ImGui::MenuItem("delete", "Del", false, any && pts.size() > stt.pick.size())) removePicked();
+        if (ImGui::MenuItem("pick all", "Ctrl+A")) {
+            stt.pick.clear();
+            for (int i = 0; i < (int)pts.size(); ++i) stt.pick.insert(i);
+        }
+        ImGui::EndPopup();
+    }
+    if (hov && !stt.dragging && !stt.boxing) {
+        double x, y;
+        fromS(m, x, y);
+        ImGui::SetTooltip("%s  x %.3f  y %.3f\nclick a point: pick, Shift+click: add to the pick, drag off the curve: box-pick\n"
+                          "click on the curve: add a point (Ctrl+click: anywhere), drag: move the picked points\n"
+                          "Shift-drag: sideways, Ctrl-drag: up / down, Delete or double-click: remove\n"
+                          "right-click: smooth / cusp / flat, double-click off the curve: %s the graph",
+                          stt.sel.c_str(), x, y, stt.big ? "shrink" : "enlarge");
     }
     (void)avail;
 }
@@ -2057,10 +2454,18 @@ void channelsKnob(Ctx& c, const KnobDef& k, float avail) {
     }
 }
 
-// A divider's title ("@ext Options": the Write's file type).
+// A divider's title ("@ext Options": the Write's file type; "@ext2": its also-write file's).
 std::string dividerLabel(Ctx& c, const KnobDef& k) {
     std::string l = k.label;
-    auto at = l.find("@ext");
+    auto at = l.find("@ext2");
+    if (at != std::string::npos) {
+        std::string f = getString(c.node, "also_write", ""), ext;
+        auto dot = f.rfind('.');
+        if (dot != std::string::npos) ext = f.substr(dot + 1);
+        l.replace(at, 5, ext);
+        return l;
+    }
+    at = l.find("@ext");
     if (at != std::string::npos) {
         std::string f = getString(c.node, "file", ""), ext;
         auto dot = f.rfind('.');
@@ -2075,7 +2480,16 @@ void knob(Ctx& c, const KnobDef& k) {
     const bool enabled = k.enableWhen.empty() || condOk(c.node, k.enableWhen);
     if (!enabled) ImGui::BeginDisabled();
     gLabelReset = false;
+    c.wideText.clear();
     knobBody(c, k);
+    if (!c.wideText.empty()) {  // Ctrl+double-clicked text field: its whole value, wrapped under the row
+        ImGui::Indent(kit::labelWidth());
+        ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
+        ImGui::TextWrapped("%s", c.wideText.c_str());
+        ImGui::PopStyleColor();
+        ImGui::Unindent(kit::labelWidth());
+        c.wideText.clear();
+    }
     if (gLabelReset && enabled && !k.name.empty() && findParam(c.node, k.name)) {  // double-click on the name: reset (#76)
         c.app.checkpoint();
         std::string name = c.node->name, key = k.name;
@@ -2476,12 +2890,47 @@ void knobBody(Ctx& c, const KnobDef& k) {
         curvesKnob(c, k, avail);
     } else if (k.type == Knob::Text) {
         textEdit(c, k, getString(c.node, k.name, k.def.is_string() ? k.def.get<std::string>() : ""), avail);
+    } else if (k.type == Knob::String && k.name == "mask_channel") {
+        // the mask's channel: auto (alpha, else luminance, else red: resolveMaskChannel) shows what it
+        // picked from what's connected; or pick one, or type a layer's channel (mask.a)
+        const std::string cur = getString(c.node, k.name, "auto");
+        Node* mk = nullptr;
+        for (int i = 0; i < c.node->maxInputs() && !mk; ++i)
+            if (c.node->inputLabel(i) == "mask") mk = c.node->input(i);
+        const ChannelSet chans = mk ? c.app.channelsOf(mk->name) : ChannelSet{};
+        const MaskChannel res = resolveMaskChannel(chans, cur);
+        std::string lc = cur;
+        for (auto& ch : lc) ch = (char)std::tolower((unsigned char)ch);
+        const bool isAuto = lc == "auto" || lc.empty();
+        std::string preview = isAuto ? (mk && !res.name.empty() ? "auto (" + (res.luma ? std::string("luma") : res.name) + ")" : "auto") : cur;
+        if (!isAuto && mk && !res.luma && res.ch < 0) preview += " (missing)";
+        const float w = k.width > 0 ? k.width : std::min(avail, 220.0f);
+        if (kit::beginCombo("##maskch", preview.c_str(), w)) {
+            std::vector<std::string> opts = {"auto", "A", "luminance", "R", "G", "B"};
+            for (auto& ch : chans)
+                if (std::find(opts.begin(), opts.end(), ch) == opts.end()) opts.push_back(ch);
+            if (!isAuto && std::find(opts.begin(), opts.end(), cur) == opts.end()) opts.push_back(cur);
+            for (auto& o : opts) {
+                const bool sel = isAuto ? o == "auto" : o == cur;
+                if (ImGui::Selectable(o.c_str(), sel)) {
+                    c.app.checkpoint();
+                    change(c, k.name, [o](json& j) { j = o; });
+                }
+                if (o == "auto" && ImGui::IsItemHovered())
+                    ImGui::SetTooltip("The mask's alpha; with no alpha, its luminance (Rec.709 of R G B);\nwith neither, its red (or first) channel");
+            }
+            ImGui::EndCombo();
+        }
+        if (ImGui::IsItemHovered() && !ImGui::IsPopupOpen("##maskch"))
+            ImGui::SetTooltip(isAuto ? "Mask channel: auto picks alpha, else luminance, else red" : "Mask channel (auto: alpha, else luminance, else red)");
     } else if (k.type == Knob::String) {
         stringEdit(c, k, getString(c.node, k.name, k.def.is_string() ? k.def.get<std::string>() : ""), k.width > 0 ? k.width : avail);
     } else if (k.type == Knob::File && k.name == "font") {
         // a font: pick one installed on this machine by name (#108), or browse for a font file
         const std::string cur = p.str(k.name, k.def.is_string() ? k.def.get<std::string>() : "");
-        stringEdit(c, k, cur, avail - 56);
+        // room for the font list arrow and the browse button (#108: "..." sat partly off the panel)
+        const float sp = ImGui::GetStyle().ItemSpacing.x;
+        stringEdit(c, k, cur, avail - ImGui::GetFrameHeight() - (ImGui::CalcTextSize("...").x + ImGui::GetStyle().FramePadding.x * 2) - sp * 2);
         ImGui::SameLine();
         if (ImGui::ArrowButton("##fonts", ImGuiDir_Down)) ImGui::OpenPopup("##fontlist");
         if (ImGui::IsItemHovered()) ImGui::SetTooltip("Fonts installed on this computer");
@@ -2651,6 +3100,13 @@ bool condOk(const Node* n, const std::string& cond) {
     if (eq == std::string::npos) return true;
     std::string key = cond.substr(0, eq), vals = cond.substr(eq + 1);
     std::string defv;
+    if (key == "@ext2") {  // the also-write file's extension (nothing without one)
+        std::string f = getString(n, "also_write", "");
+        auto dot = f.rfind('.');
+        std::string ext = dot == std::string::npos ? "" : f.substr(dot + 1);
+        for (auto& ch : ext) ch = (char)std::tolower((unsigned char)ch);
+        return !ext.empty() && ("|" + vals + "|").find("|" + ext + "|") != std::string::npos;
+    }
     if (key == "@ext") {  // the file's extension
         std::string f = getString(n, "file", "");
         auto dot = f.rfind('.');
@@ -2675,6 +3131,7 @@ bool condOk(const Node* n, const std::string& cond) {
 
 // One "key=v1|v2" of a knob's "when": does the knob `key` hold one of the values?
 static bool whenOne(const Node* n, const NodeDef& def, const std::string& when) {
+    if (when == "@hidden") return false;  // a param kept for scripts and files, drawn by a custom row instead
     if (when.rfind("@", 0) == 0) return condOk(n, when);
     size_t eq = when.find('=');
     if (eq == std::string::npos) return true;
@@ -3815,6 +4272,162 @@ void infoKnob(Ctx& c, const KnobDef& k) {
         }
         return;
     }
+    if (k.info == "chops_rows") {  // ChannelOps: its six rows, with channel pickers and up / down (#166)
+        Node* n = c.node;
+        const ChannelSet bCh = n->input(0) ? c.app.channelsOf(n->input(0)->name) : rgbaChannels();
+        const ChannelSet aCh = n->input(1) ? c.app.channelsOf(n->input(1)->name) : ChannelSet{};
+        static const char* kOps[] = {"none", "copy", "swap", "fill", "add", "multiply", "remove"};
+        constexpr int kRows = 6;
+        auto str = [&](const std::string& key) { return n->params.str(key, key.rfind("op", 0) == 0 ? "none" : ""); };
+        auto setStr = [&](const std::string& key, const std::string& v) { change(c, key, [v](json& j) { j = v; }); };
+        // the layers of a channel set ("diffuse" for diffuse.R ...), for remove
+        auto layersOf = [](const ChannelSet& cs) {
+            std::vector<std::string> l;
+            for (auto& ch : cs)
+                if (auto d = ch.find('.'); d != std::string::npos && std::find(l.begin(), l.end(), ch.substr(0, d)) == l.end())
+                    l.push_back(ch.substr(0, d));
+            return l;
+        };
+        // a text field you can type in, with a list to pick from (filtered by what's typed in the search box)
+        auto picker = [&](const char* id, const std::string& key, bool isFrom, const std::string& op) {
+            std::string cur = str(key);
+            char buf[256];
+            std::snprintf(buf, sizeof buf, "%s", cur.c_str());
+            ImGui::PushID(id);
+            ImGui::SetNextItemWidth(ImGui::GetFontSize() * 6.5f);
+            ImGui::InputTextWithHint("##t", isFrom ? "from" : "to", buf, sizeof buf);
+            if (ImGui::IsItemDeactivatedAfterEdit()) {
+                c.app.checkpoint();
+                setStr(key, buf);
+            }
+            ImGui::SameLine(0, 1);
+            if (ImGui::ArrowButton("##pick", ImGuiDir_Down)) ImGui::OpenPopup("pick");
+            if (ImGui::IsItemHovered()) ImGui::SetTooltip("Pick a channel");
+            if (ImGui::BeginPopup("pick")) {
+                static char filter[64] = "";
+                if (ImGui::IsWindowAppearing()) {
+                    filter[0] = 0;
+                    ImGui::SetKeyboardFocusHere();
+                }
+                ImGui::SetNextItemWidth(ImGui::GetFontSize() * 12);
+                ImGui::InputTextWithHint("##f", "search", filter, sizeof filter);
+                std::string fl = filter;
+                for (auto& ch : fl) ch = (char)std::tolower((unsigned char)ch);
+                auto match = [&](const std::string& s) {
+                    std::string l = s;
+                    for (auto& ch : l) ch = (char)std::tolower((unsigned char)ch);
+                    return fl.empty() || l.find(fl) != std::string::npos;
+                };
+                ImGui::BeginChild("##list", ImVec2(ImGui::GetFontSize() * 14, ImGui::GetFontSize() * 16));
+                auto item = [&](const std::string& v, const std::string& shown) {
+                    if (!match(shown)) return;
+                    if (ImGui::Selectable(shown.c_str(), v == cur)) {
+                        c.app.checkpoint();
+                        setStr(key, v);
+                        ImGui::CloseCurrentPopup();
+                    }
+                };
+                if (!aCh.empty() || !isFrom) ImGui::SeparatorText(isFrom ? "B input" : "channels");
+                for (auto& ch : bCh) item(ch, ch);
+                if (isFrom && op == "remove") {
+                    ImGui::SeparatorText("whole layers");
+                    for (auto& l : layersOf(bCh)) item(l, l);
+                }
+                if (isFrom && !aCh.empty() && op != "swap" && op != "remove") {
+                    ImGui::SeparatorText("A input");
+                    for (auto& ch : aCh) item("A:" + ch, "A:" + ch);
+                }
+                if (!isFrom && fl.size() > 0 && std::find(bCh.begin(), bCh.end(), std::string(filter)) == bCh.end()) {
+                    ImGui::Separator();
+                    if (ImGui::Selectable(("new channel: " + std::string(filter)).c_str())) {
+                        c.app.checkpoint();
+                        setStr(key, filter);
+                        ImGui::CloseCurrentPopup();
+                    }
+                }
+                ImGui::EndChild();
+                ImGui::EndPopup();
+            }
+            ImGui::PopID();
+        };
+        // swap rows r and r+1 (all four values; an animated amount goes along as it is)
+        auto swapRows = [&](int r) {
+            const std::string a = std::to_string(r + 1), b = std::to_string(r + 2);
+            c.app.checkpoint();
+            const std::string name = n->name;
+            c.app.edit([name, a, b](Comp& comp) {
+                Node* m = comp.find(name);
+                if (!m) return;
+                for (const char* f : {"op", "from", "to", "amount"}) {
+                    json& x = m->params.data[f + a];
+                    json& y = m->params.data[f + b];
+                    std::swap(x, y);
+                    if (x.is_null()) m->params.data.erase(f + a);
+                    if (y.is_null()) m->params.data.erase(f + b);
+                }
+                m->paramsChanged();
+            });
+        };
+        ImGui::PushTextWrapPos(0);
+        ImGui::TextDisabled("Done top to bottom (the arrows on the left move a row). Type a channel or pick one with the arrow; "
+                            "A:<channel> reads the A input.");
+        ImGui::PopTextWrapPos();
+        const float pickW = ImGui::GetFontSize() * 6.5f + 1 + ImGui::GetFrameHeight();
+        for (int r = 0; r < kRows; ++r) {
+            const std::string i = std::to_string(r + 1);
+            ImGui::PushID(r);
+            // up / down: the order matters
+            ImGui::BeginDisabled(r == 0);
+            if (ImGui::ArrowButton("##up", ImGuiDir_Up)) swapRows(r - 1);
+            ImGui::EndDisabled();
+            if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) ImGui::SetTooltip("Move this row up (done earlier)");
+            ImGui::SameLine(0, 2);
+            ImGui::BeginDisabled(r == kRows - 1);
+            if (ImGui::ArrowButton("##down", ImGuiDir_Down)) swapRows(r);
+            ImGui::EndDisabled();
+            if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) ImGui::SetTooltip("Move this row down (done later)");
+            ImGui::SameLine();
+            std::string op = str("op" + i);
+            ImGui::SetNextItemWidth(ImGui::GetFontSize() * 5.5f);
+            if (kit::beginComboFlat("##op", op.c_str())) {
+                for (const char* o : kOps)
+                    if (ImGui::Selectable(o, op == o)) {
+                        c.app.checkpoint();
+                        setStr("op" + i, o);
+                    }
+                ImGui::EndCombo();
+            }
+            const bool off = op == "none" || op.empty();
+            if (off) ImGui::BeginDisabled();
+            ImGui::SameLine();  // (columns kept in line: a row without from / to leaves its gap)
+            if (op != "fill") picker("from", "from" + i, true, op);
+            else ImGui::Dummy(ImVec2(pickW, ImGui::GetFrameHeight()));
+            ImGui::SameLine();
+            if (op != "remove") picker("to", "to" + i, false, op);
+            else ImGui::Dummy(ImVec2(pickW, ImGui::GetFrameHeight()));
+            if (op == "copy" || op == "fill" || op == "add" || op == "multiply") {
+                ImGui::SameLine();
+                const json& av = n->params.data.contains("amount" + i) ? n->params.data["amount" + i] : json();
+                float amt = (float)n->params.num("amount" + i, c.app.frame, 1);
+                ImGui::SetNextItemWidth(ImGui::GetFontSize() * 3.5f);
+                if (params::isAnimated(av)) {
+                    ImGui::BeginDisabled();
+                    ImGui::DragFloat("##amt", &amt, 0.01f, 0, 1, "%.3f");
+                    ImGui::EndDisabled();
+                    if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+                        ImGui::SetTooltip("Animated: change its keys in the Curve Editor");
+                } else {
+                    ImGui::DragFloat("##amt", &amt, 0.01f, 0, 1, "%.3f");
+                    if (ImGui::IsItemHovered()) ImGui::SetTooltip("amount (fill: the value)");
+                    if (ImGui::IsItemActivated()) c.app.checkpoint();
+                    if (ImGui::IsItemEdited()) change(c, "amount" + i, [amt](json& j) { j = amt; });
+                }
+            }
+            if (off) ImGui::EndDisabled();
+            ImGui::PopID();
+        }
+        return;
+    }
     if (k.info == "copy_rows") {  // the classic Copy: "Copy channel [A channel] to [channel]", four rows
         Node* n = c.node;
         ChannelSet fromCh = n->input(1) ? c.app.channelsOf(n->input(1)->name) : ChannelSet{};
@@ -4074,6 +4687,10 @@ void buttonAction(Ctx& c, const std::string& action) {
             });
             a->message(nm + ": imported " + pj.value("import_info", std::string()));
         });
+        return;
+    }
+    if (action == "abc_export") {  // Scene3D / VanishingCamera: the scene and camera as Alembic
+        exportAlembic(c.app, c.ui, c.node);
         return;
     }
     if (action == "reflink_this_frame") {  // ReferenceLink: the frame being viewed is the reference
@@ -4744,11 +5361,13 @@ void nodeTab(Ctx& c) {
         bool hide = n->ui.value("hide_input", false);
         if (kit::checkbox("hide input", &hide)) setUi("hide_input", hide ? json(true) : json());
         if (ImGui::IsItemHovered()) ImGui::SetTooltip("Don't draw the pipe into input 0 (the connection stays)");
-        if (n->type == "Read") {  // the classic postage stamp: a thumbnail on the node in the graph
+        if (n->type != "Dot" && n->type != "Viewer" && n->type != "Backdrop" && n->type != "StickyNote") {
+            // the classic postage stamp: a thumbnail on the node in the graph (Reads by default; any node with Alt+T)
             ImGui::SameLine();
-            bool ps = n->ui.value("postage_stamp", true);
-            if (kit::checkbox("postage stamp", &ps)) setUi("postage_stamp", ps ? json() : json(false));
-            if (ImGui::IsItemHovered()) ImGui::SetTooltip("Show a thumbnail of the current frame on the node in the graph");
+            const bool def = n->type == "Read";
+            bool ps = n->ui.value("postage_stamp", def);
+            if (kit::checkbox("postage stamp", &ps)) setUi("postage_stamp", ps == def ? json() : json(ps));
+            if (ImGui::IsItemHovered()) ImGui::SetTooltip("Show a thumbnail of the current frame on the node in the graph (Alt+T in the graph)");
         }
     }
     static const NodeDef nodeDef = {"(node)", "", {
@@ -4839,10 +5458,24 @@ static void nodePanelBody(App& app, UiState& ui, Node* n, bool* keepOpen) {
                 if (!k.name.empty() && k.type != Knob::File && k.type != Knob::Button && k.type != Knob::Divider &&
                     k.type != Knob::Info && k.type != Knob::Json && k.type != Knob::Text)
                     keys.push_back(k.name);
+            // the roto nodes draw their own panel (no knobs): their node-wide settings, and every shape's
+            // and stroke's settings back to default; the shapes, strokes, transforms and keys stay (#20)
+            const bool roto = n->type == "Roto" || n->type == "RotoPaint" || n->type == "PowerRoto" || n->type == "SplineWarp";
+            if (roto)
+                for (const char* k : {"output", "premultiply", "clip_to", "replace", "motionblur", "shutter", "shutter_offset"}) keys.push_back(k);
             app.checkpoint();
             std::string name = n->name;
-            app.edit([name, keys](Comp& comp) {
+            app.edit([name, keys, roto](Comp& comp) {
                 if (Node* nd = comp.find(name)) {
+                    if (roto && nd->params.data.contains("shapes") && nd->params.data["shapes"].is_array())
+                        for (json& it : nd->params.data["shapes"]) {
+                            if (!it.is_object()) continue;
+                            for (const char* k : {"opacity", "feather", "feather_on", "falloff", "feather_type", "visible", "locked",
+                                                  "motionblur", "invert", "blend", "color", "size", "hardness", "spacing", "effect",
+                                                  "grain", "repair_gap", "build_up", "write_on", "pressure", "time_offset", "time_mode",
+                                                  "align", "grow", "blur", "blur_type", "channel", "tension"})
+                                it.erase(k);  // (not their transforms, points or clone offsets: the work itself)
+                        }
                     for (auto& key : keys) eraseParam(nd, key);
                     nd->paramsChanged();
                 }
@@ -4868,6 +5501,15 @@ static void nodePanelBody(App& app, UiState& ui, Node* n, bool* keepOpen) {
     ImGui::Indent(6);
     // Knob defaults use the project format (no render-engine queries on the UI thread).
     Ctx c{app, ui, n, app.frame, app.comp->format};
+    // its thumbnail (postage stamp on: Reads by default, any node with Alt+T in the graph)
+    {
+        unsigned tex = 0;
+        int tw = 0, th = 0;
+        if (graphStampTexture(app, n, &tex, &tw, &th) && tw > 0 && th > 0) {
+            const float w = std::min(220.0f, ImGui::GetContentRegionAvail().x), h = std::min(w * th / tw, 160.0f);
+            ImGui::Image((ImTextureID)(intptr_t)tex, ImVec2(h * tw / th, h));
+        }
+    }
 
     // Name (rename on Enter). Merge keeps its name field in the panel header.
     const ImVec2 bodyCursor=ImGui::GetCursorScreenPos();
@@ -5070,6 +5712,23 @@ static void nodePanelBody(App& app, UiState& ui, Node* n, bool* keepOpen) {
             if (on) ImGui::PopStyleColor();
             if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", tip);
         };
+        // #166: a starting point from the picture, at the top where keying starts
+        if (n->type == "Qualifier" || n->type == "CurveKeyer") {
+            modeButton("sample colour", "keyer sample",
+                       "Drag a box (or click) in the viewer over the colour to key: sets the hue, saturation and luma\n"
+                       "ranges from what's in it. Shift+drag adds more to them. Esc stops.");
+            ImGui::Separator();
+        }
+        for (auto& k : def->knobs) {
+            if (k.type != Knob::Divider) shown.insert(k.name);
+            if (k.type == Knob::Channels) shown.insert(k.name + "_off");  // Merge's A / B channel boxes
+        }
+        drawKnobs(c, *def, mainTabKey);
+        if (n->type == "Group") groupPanel(c, shown);
+        if (mlnodes::isML(n)) {
+            drawMLPanel(app, ui, n);
+            shown.insert("ml");
+        }
         if (n->type == "ZDefocus") {
             ImGui::Separator();
             modeButton("pick focus", "focus", "Click what should be sharp in the viewer: sets the focus plane from its depth.");
@@ -5378,7 +6037,9 @@ void openFloatPanel(App& app, UiState& ui, const std::string& name) {
     if (!n) return;
     for (auto& f : ui.floatPanels)
         if (f.node == name) { f.focus = true; return; }
-    ui.floatPanels.emplace_back(*n);
+    FloatPanel fp(*n);
+    if (ImGui::IsMousePosValid()) fp.at = ImGui::GetMousePos();
+    ui.floatPanels.push_back(fp);
     app.panelsFloating.insert(name);  // (its viewer tools show from now, not from when it is first drawn)
     app.panelFocus = name;
 }
@@ -5392,10 +6053,44 @@ void drawFloatPanels(App& app, UiState& ui) {
     for (auto& f : ui.floatPanels) {
         Node* n = app.node(f.node);
         if (!n) { done.push_back(f.node); continue; }
-        const ImVec2 work = ImGui::GetMainViewport()->WorkSize;
-        const float fontSize = ImGui::GetFontSize();
-        ImGui::SetNextWindowSize(ImVec2(std::min(fontSize * 43, work.x * 0.9f),
-                                      std::min(fontSize * 35, work.y * 0.9f)), ImGuiCond_FirstUseEver);
+        const bool fit = look().fitPanels;  // Preferences > Colours: wide, and tall enough for every knob
+        const ImVec2 size(ImGui::GetFontSize() * (fit ? 40 : 30), ImGui::GetFontSize() * 26);
+        ImGui::SetNextWindowSize(size, fit ? ImGuiCond_Appearing : ImGuiCond_FirstUseEver);
+        if (f.at.x >= 0) {  // just above the mouse, on the monitor it is on (not where it was last time)
+            ImVec2 lo(0, 0), hi = ImGui::GetIO().DisplaySize;
+            if (ImGui::GetIO().ConfigFlags & ImGuiConfigFlags_ViewportsEnable) {
+                for (auto& m : ImGui::GetPlatformIO().Monitors) {
+                    if (f.at.x >= m.WorkPos.x && f.at.y >= m.WorkPos.y && f.at.x < m.WorkPos.x + m.WorkSize.x &&
+                        f.at.y < m.WorkPos.y + m.WorkSize.y) {
+                        lo = m.WorkPos;
+                        hi = ImVec2(m.WorkPos.x + m.WorkSize.x, m.WorkPos.y + m.WorkSize.y);
+                    }
+                }
+            } else {
+                lo = ImGui::GetMainViewport()->WorkPos;
+                hi = ImVec2(lo.x + ImGui::GetMainViewport()->WorkSize.x, lo.y + ImGui::GetMainViewport()->WorkSize.y);
+            }
+            f.workLo = lo, f.workHi = hi;
+            ImVec2 p(f.at.x - size.x * 0.5f, f.at.y - size.y - ImGui::GetFontSize());
+            p.x = std::clamp(p.x, lo.x, std::max(lo.x, hi.x - size.x));
+            p.y = std::clamp(p.y, lo.y, std::max(lo.y, hi.y - size.y));
+            ImGui::SetNextWindowPos(p, ImGuiCond_Always);
+            f.at = ImVec2(-1, -1);
+        } else if (fit && f.knobsH > 0 && f.fitFrames < 3 && f.workHi.y > f.workLo.y) {
+            // the knobs' height is known: the window grows to show them all (up to the monitor), and
+            // moves up when it would run off the bottom
+            ++f.fitFrames;
+            if (ImGuiWindow* w = ImGui::FindWindowByName((f.node + " (" + n->type + ")###float_" + f.node).c_str())) {
+                const ImGuiStyle& st = ImGui::GetStyle();
+                const float chrome = w->TitleBarHeight + st.WindowPadding.y * 2 + ImGui::GetFrameHeightWithSpacing() +
+                                     st.ItemSpacing.y * 2 + 4;
+                const float h = std::min(f.knobsH + chrome, f.workHi.y - f.workLo.y);
+                ImVec2 pos = w->Pos;
+                if (pos.y + h > f.workHi.y) pos.y = std::max(f.workLo.y, f.workHi.y - h);
+                ImGui::SetNextWindowSize(ImVec2(w->Size.x, h), ImGuiCond_Always);
+                ImGui::SetNextWindowPos(pos, ImGuiCond_Always);
+            }
+        }
         if (f.focus) { ImGui::SetNextWindowFocus(); f.focus = false; }
         bool open = true;
         const std::string title = f.node + " Properties###float_" + f.node;
@@ -5403,6 +6098,7 @@ void drawFloatPanels(App& app, UiState& ui) {
             const float bar = ImGui::GetFrameHeightWithSpacing() + ImGui::GetStyle().ItemSpacing.y;
             ImGui::BeginChild("knobs", ImVec2(0, -bar));
             nodePanel(app, ui, n, nullptr);
+            f.knobsH = ImGui::GetCursorPosY();  // (scrolled or not: the whole column's height)
             ImGui::EndChild();
             ImGui::Separator();
             const bool changed = f.changed(*n);

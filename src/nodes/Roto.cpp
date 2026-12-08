@@ -26,7 +26,7 @@ namespace strata::roto {
 // ------------------------------------------------------------------ storage
 
 namespace {
-constexpr int kComps = 11;  // x, y, lx, ly, rx, ry, fx, fy, dw, df, s
+constexpr int kComps = 15;  // x, y, lx, ly, rx, ry, fx, fy, dw, df, s, flx, fly, frx, fry
 double comp(const Pt& p, int c) { return (&p.x)[c]; }
 double& comp(Pt& p, int c) { return (&p.x)[c]; }
 double rnd(double v) { return std::round(v * 1000.0) / 1000.0; }  // keep files readable
@@ -49,7 +49,8 @@ json ptsJson(const Pts& pts) {
     json a = json::array();
     for (auto& p : pts) {
         json e = {rnd(p.x), rnd(p.y), rnd(p.lx), rnd(p.ly), rnd(p.rx), rnd(p.ry)};
-        const bool typed = p.s != 0;  // (an X-spline point's type / a B-spline weight: the 11th value)
+        const bool ftan = p.featherTangents();  // (the feather's own tangents: values 12-15)
+        const bool typed = p.s != 0 || ftan;  // (an X-spline point's type / a B-spline weight: the 11th value)
         const bool extra = p.dw != 0 || p.df != 0 || typed;
         if (p.fx != 0 || p.fy != 0 || extra) {
             e.push_back(rnd(p.fx));
@@ -60,9 +61,39 @@ json ptsJson(const Pts& pts) {
             e.push_back(rnd(p.df));
         }
         if (typed) e.push_back(rnd(p.s));
+        if (ftan)
+            for (double v : {p.flx, p.fly, p.frx, p.fry}) e.push_back(rnd(v));
         a.push_back(e);
     }
     return a;
+}
+
+Pts featherCurve(const Pts& curve) {
+    Pts f = curve;
+    for (auto& p : f) {
+        p.x += p.fx, p.y += p.fy;
+        p.lx += p.flx, p.ly += p.fly;
+        p.rx += p.frx, p.ry += p.fry;
+    }
+    return f;
+}
+
+Pt mapPt(const Pt& p, const std::function<V2(double, double)>& f) {
+    Pt o = p;
+    const V2 q = f(p.x, p.y), L = f(p.x + p.lx, p.y + p.ly), R = f(p.x + p.rx, p.y + p.ry);
+    o.x = q.x, o.y = q.y;
+    o.lx = L.x - q.x, o.ly = L.y - q.y, o.rx = R.x - q.x, o.ry = R.y - q.y;
+    if (p.fx != 0 || p.fy != 0) {
+        const V2 F = f(p.x + p.fx, p.y + p.fy);
+        o.fx = F.x - q.x, o.fy = F.y - q.y;
+    }
+    if (p.featherTangents()) {  // the feather's handle ends, less the point's mapped tangents
+        const double Fx = p.x + p.fx, Fy = p.y + p.fy;
+        const V2 F = f(Fx, Fy), FL = f(Fx + p.lx + p.flx, Fy + p.ly + p.fly), FR = f(Fx + p.rx + p.frx, Fy + p.ry + p.fry);
+        o.flx = FL.x - F.x - o.lx, o.fly = FL.y - F.y - o.ly;
+        o.frx = FR.x - F.x - o.rx, o.fry = FR.y - F.y - o.ry;
+    }
+    return o;
 }
 
 bool isStroke(const json& s) { return s.value("kind", std::string()) == "stroke"; }
@@ -358,16 +389,14 @@ Pts curveAt(const json& s, double frame, const Xf& parent) {
     if (m.identity()) return c;
     const bool aff = m.affine();
     for (auto& p : c) {
-        const V2 q = m.apply(p.x, p.y);
-        V2 l, r, f;
-        if (aff) {
-            l = m.linear(p.lx, p.ly), r = m.linear(p.rx, p.ry), f = m.linear(p.fx, p.fy);
-        } else {  // projective: the handles' ends as positions
-            const V2 L = m.apply(p.x + p.lx, p.y + p.ly), Rr = m.apply(p.x + p.rx, p.y + p.ry), F = m.apply(p.x + p.fx, p.y + p.fy);
-            l = {L.x - q.x, L.y - q.y}, r = {Rr.x - q.x, Rr.y - q.y}, f = {F.x - q.x, F.y - q.y};
+        if (!aff) {  // projective: the handles' ends as positions
+            p = mapPt(p, [&](double x, double y) { return m.apply(x, y); });
+            continue;
         }
-        const double dw = p.dw, df = p.df;
-        p = {q.x, q.y, l.x, l.y, r.x, r.y, f.x, f.y, dw, df, p.s};
+        const V2 q = m.apply(p.x, p.y), l = m.linear(p.lx, p.ly), r = m.linear(p.rx, p.ry), f = m.linear(p.fx, p.fy);
+        const V2 fl = m.linear(p.flx, p.fly), fr = m.linear(p.frx, p.fry);
+        p.x = q.x, p.y = q.y, p.lx = l.x, p.ly = l.y, p.rx = r.x, p.ry = r.y, p.fx = f.x, p.fy = f.y;
+        p.flx = fl.x, p.fly = fl.y, p.frx = fr.x, p.fry = fr.y;
     }
     return c;
 }
@@ -580,16 +609,24 @@ double smooth01(double t, double falloff, int type = kFeatherSmooth) {
     return falloff != 1.0 && falloff > 0 ? std::pow(s, falloff) : s;
 }
 
-// Triangle with per-vertex alpha, max-composited into cov.
+// Triangle with per-vertex alpha, max-composited into cov. Pixels whose centre is up to `reach`
+// pixels outside the triangle get the alpha carried on past its edge (clamped to 0..1), so a ramp
+// that meets the anti-aliased inside of the shape at full alpha has no half-covered seam (#161).
 void rasterTriangle(const V2& p0, const V2& p1, const V2& p2, double a0, double a1, double a2, const Region& r,
-                    double falloff, std::vector<float>& cov, int type) {
+                    double falloff, std::vector<float>& cov, int type, double reach = 0.0) {
     double area = (p1.x - p0.x) * (p2.y - p0.y) - (p2.x - p0.x) * (p1.y - p0.y);
     if (std::fabs(area) < 1e-9) return;
-    int x1 = std::max(r.x1, (int)std::floor(std::min({p0.x, p1.x, p2.x})));
-    int x2 = std::min(r.x2, (int)std::ceil(std::max({p0.x, p1.x, p2.x})) + 1);
-    int y1 = std::max(r.y1, (int)std::floor(std::min({p0.y, p1.y, p2.y})));
-    int y2 = std::min(r.y2, (int)std::ceil(std::max({p0.y, p1.y, p2.y})) + 1);
+    const int pad = reach > 0 ? (int)std::ceil(reach) : 0;
+    int x1 = std::max(r.x1, (int)std::floor(std::min({p0.x, p1.x, p2.x})) - pad);
+    int x2 = std::min(r.x2, (int)std::ceil(std::max({p0.x, p1.x, p2.x})) + 1 + pad);
+    int y1 = std::max(r.y1, (int)std::floor(std::min({p0.y, p1.y, p2.y})) - pad);
+    int y2 = std::min(r.y2, (int)std::ceil(std::max({p0.y, p1.y, p2.y})) + 1 + pad);
     const int W = r.x2 - r.x1;
+    // A barycentric weight of -t is t times the opposite vertex's height outside that edge.
+    const double aa = std::fabs(area);
+    const double h0 = aa / std::max(1e-12, std::hypot(p2.x - p1.x, p2.y - p1.y));
+    const double h1 = aa / std::max(1e-12, std::hypot(p0.x - p2.x, p0.y - p2.y));
+    const double h2 = aa / std::max(1e-12, std::hypot(p1.x - p0.x, p1.y - p0.y));
     for (int y = y1; y < y2; ++y) {
         double cy = y + 0.5;
         for (int x = x1; x < x2; ++x) {
@@ -597,7 +634,11 @@ void rasterTriangle(const V2& p0, const V2& p1, const V2& p2, double a0, double 
             double w0 = ((p1.x - cx) * (p2.y - cy) - (p2.x - cx) * (p1.y - cy)) / area;
             double w1 = ((p2.x - cx) * (p0.y - cy) - (p0.x - cx) * (p2.y - cy)) / area;
             double w2 = 1 - w0 - w1;
-            if (w0 < -1e-9 || w1 < -1e-9 || w2 < -1e-9) continue;
+            if (w0 < -1e-9 || w1 < -1e-9 || w2 < -1e-9) {
+                if (reach <= 0) continue;
+                const double out = std::max({-w0 * h0, -w1 * h1, -w2 * h2});
+                if (out > reach) continue;
+            }
             float v = (float)smooth01(w0 * a0 + w1 * a1 + w2 * a2, falloff, type);
             float& o = cov[(size_t)(y - r.y1) * W + (x - r.x1)];
             o = std::max(o, v);
@@ -622,6 +663,19 @@ Pts splitSegment(const Pts& pts, bool closed, int seg, double t) {
     V2 ab = lerp(a, b, t), bc = lerp(b, c, t), cd = lerp(c, d, t);
     V2 abc = lerp(ab, bc, t), bcd = lerp(bc, cd, t), m = lerp(abc, bcd, t);
     Pt np{m.x, m.y, abc.x - m.x, abc.y - m.y, bcd.x - m.x, bcd.y - m.y, p.fx + (q.fx - p.fx) * t, p.fy + (q.fy - p.fy) * t};
+    if (p.featherTangents() || q.featherTangents()) {
+        // The feather curve has its own shape here: split it too, so it doesn't move, and keep
+        // its new handles as offsets from the main curve's.
+        V2 fa{p.x + p.fx, p.y + p.fy}, fb{fa.x + p.rx + p.frx, fa.y + p.ry + p.fry}, fd{q.x + q.fx, q.y + q.fy},
+            fc{fd.x + q.lx + q.flx, fd.y + q.ly + q.fly};
+        V2 fab = lerp(fa, fb, t), fbc = lerp(fb, fc, t), fcd = lerp(fc, fd, t);
+        V2 fabc = lerp(fab, fbc, t), fbcd = lerp(fbc, fcd, t), fm = lerp(fabc, fbcd, t);
+        np.fx = fm.x - m.x, np.fy = fm.y - m.y;
+        np.flx = (fabc.x - fm.x) - np.lx, np.fly = (fabc.y - fm.y) - np.ly;
+        np.frx = (fbcd.x - fm.x) - np.rx, np.fry = (fbcd.y - fm.y) - np.ry;
+        p.frx = (fab.x - fa.x) - (ab.x - a.x), p.fry = (fab.y - fa.y) - (ab.y - a.y);
+        q.flx = (fcd.x - fd.x) - (cd.x - d.x), q.fly = (fcd.y - fd.y) - (cd.y - d.y);
+    }
     p.rx = ab.x - a.x;
     p.ry = ab.y - a.y;
     q.lx = cd.x - d.x;
@@ -655,6 +709,7 @@ void smoothPoint(Pts& pts, bool closed, int i) {
 void cuspPoint(Pts& pts, int i) {
     if (i < 0 || i >= (int)pts.size()) return;
     pts[i].lx = pts[i].ly = pts[i].rx = pts[i].ry = 0;
+    pts[i].flx = pts[i].fly = pts[i].frx = pts[i].fry = 0;  // (the feather's corner too)
 }
 
 V2 outwardNormal(const Pts& pts, int i) {
@@ -758,7 +813,7 @@ void rasterize(const std::vector<V2>& poly, const Region& r, double feather, dou
 void rasterizeShape(const Pts& curve, double scale, const Region& r, double feather, double falloff, std::vector<float>& cov,
                     int type, double grow) {
     bool perPoint = false;
-    for (auto& p : curve) perPoint = perPoint || p.fx != 0 || p.fy != 0;
+    for (auto& p : curve) perPoint = perPoint || p.feathered();
     if (!perPoint) {
         rasterize(flatten(curve, true, scale), r, feather, falloff, cov, type, grow);
         return;
@@ -767,11 +822,7 @@ void rasterizeShape(const Pts& curve, double scale, const Region& r, double feat
     // feather offset. Alpha is 1 inside both curves and ramps between them
     // (1 at the curve, 0 at the feather for outward points; the other way round
     // for inward ones), built from matching samples of the two curves.
-    Pts fc = curve;
-    for (auto& p : fc) {
-        p.x += p.fx;
-        p.y += p.fy;
-    }
+    Pts fc = featherCurve(curve);  // (with its own tangents, #147)
     std::vector<int> st = stepsOf(curve, true, scale), st2 = stepsOf(fc, true, scale);
     for (size_t i = 0; i < st.size(); ++i) st[i] = std::max(st[i], st2[i]);
     std::vector<int> segOf;
@@ -802,8 +853,10 @@ void rasterizeShape(const Pts& curve, double scale, const Region& r, double feat
         // Skip slivers where the feather hasn't moved (nothing to ramp).
         if (std::hypot(mp[k].x - fp[k].x, mp[k].y - fp[k].y) < 0.05 && std::hypot(mp[k2].x - fp[k2].x, mp[k2].y - fp[k2].y) < 0.05)
             continue;
-        rasterTriangle(mp[k], mp[k2], fp[k2], a0, a1, 1 - a1, r, falloff, cov, type);
-        rasterTriangle(mp[k], fp[k2], fp[k], a0, 1 - a1, 1 - a0, r, falloff, cov, type);
+        // Carried on 0.75 px: the ramp reaches 1 where it meets the inner curve, whose own
+        // anti-aliased edge would otherwise leave a thin half-alpha line there (#161).
+        rasterTriangle(mp[k], mp[k2], fp[k2], a0, a1, 1 - a1, r, falloff, cov, type, 0.75);
+        rasterTriangle(mp[k], fp[k2], fp[k], a0, 1 - a1, 1 - a0, r, falloff, cov, type, 0.75);
     }
 }
 
@@ -813,6 +866,24 @@ int featherType(const std::string& name) {
     if (name == "smooth1") return kFeatherSmooth1;
     return kFeatherSmooth;
 }
+
+namespace {
+// Signed distance from (px, py) (relative to the segment's start) to the hull of a circle of radius ra at
+// the start and one of radius rb at (bx, by): negative inside. (Inigo Quilez's uneven capsule.)
+double unevenCapsuleDist(double px, double py, double bx, double by, double h, double ra, double rb) {
+    if (h <= 1e-12) return std::hypot(px, py) - std::max(ra, rb);
+    const double b = ra - rb;
+    if (b * b >= h) {  // one end's circle holds the other: the bigger circle
+        return b > 0 ? std::hypot(px, py) - ra : std::hypot(px - bx, py - by) - rb;
+    }
+    const double qx = std::abs(px * by - py * bx) / h, qy = (px * bx + py * by) / h;
+    const double cx = std::sqrt(h - b * b), cy = b;
+    const double k = cx * qy - cy * qx, m = cx * qx + cy * qy, n = qx * qx + qy * qy;
+    if (k < 0.0) return std::sqrt(h * n) - ra;
+    if (k > cx) return std::sqrt(h * (n + 1.0 - 2.0 * qy)) - rb;
+    return m - ra;
+}
+}  // namespace
 
 void rasterizeOpen(const Pts& curve, double scale, const Region& r, double width, double feather, double falloff, std::vector<float>& cov,
                    int type, double grow) {
@@ -846,11 +917,14 @@ void rasterizeOpen(const Pts& curve, double scale, const Region& r, double width
                 const double cx = x + 0.5;
                 double t = len2 > 0 ? ((cx - a.x) * dx + (cy - a.y) * dy) / len2 : 0.0;
                 t = std::clamp(t, 0.0, 1.0);
-                const double d = std::hypot(a.x + t * dx - cx, a.y + t * dy - cy);
-                const double hh = half[k] + (half[k + 1] - half[k]) * t, f = fea[k] + (fea[k + 1] - fea[k]) * t;
+                // distance past the edge of the segment's tapered capsule: the hull of its two end circles.
+                // (Not the axis distance against the width at the nearest axis point: on a taper that bulges
+                // the wider end's circle out past the next segment, a lump at every point (#146).)
+                const double sd = unevenCapsuleDist(cx - a.x, cy - a.y, dx, dy, len2, half[k], half[k + 1]);
+                const double f = fea[k] + (fea[k + 1] - fea[k]) * t;
                 double v;
-                if (f > 0.5) v = d <= hh ? 1.0 : smooth01((hh + f - d) / f, falloff, type);
-                else v = std::clamp(hh + 0.5 - d, 0.0, 1.0);
+                if (f > 0.5) v = sd <= 0 ? 1.0 : smooth01((f - sd) / f, falloff, type);
+                else v = std::clamp(0.5 - sd, 0.0, 1.0);
                 float& o = out[x - r.x1];
                 o = std::max(o, (float)v);
             }
@@ -1133,12 +1207,13 @@ public:
                     x2 = std::max(x2, p.x);
                     y2 = std::max(y2, p.y);
                 }
-                for (auto& p : c) {  // feather points
-                    x1 = std::min(x1, (p.x + p.fx) * sc);
-                    y1 = std::min(y1, (p.y + p.fy) * sc);
-                    x2 = std::max(x2, (p.x + p.fx) * sc);
-                    y2 = std::max(y2, (p.y + p.fy) * sc);
-                }
+                if (std::any_of(c.begin(), c.end(), [](const roto::Pt& p) { return p.feathered(); }))
+                    for (auto& p : roto::flatten(roto::featherCurve(c), !open, sc)) {  // the feather curve
+                        x1 = std::min(x1, p.x);
+                        y1 = std::min(y1, p.y);
+                        x2 = std::max(x2, p.x);
+                        y2 = std::max(y2, p.y);
+                    }
             }
             if (x1 > x2) continue;
             double pad = (s.value("feather_on", true) ? std::max(0.0, params::evalScalar(s.value("feather", json(0.0)), frame, 0.0)) : 0.0) * sc + 2;
@@ -1206,9 +1281,10 @@ public:
             std::vector<float> zero(out.channels.size(), 0.0f);
             out.fill(zero.data());
         }
+        const bool surface = surfaceReplace();
         if (params.flag("replace", false))  // the output channels start empty: only the shapes are in them
             for (const auto& o : outChannels())
-                if (int k = out.ch(o); k >= 0)
+                if (int k = out.ch(o); k >= 0 && (!surface || o == "A"))  // (painted surface: the alpha only)
                     for (int y = R.y1; y < R.y2; ++y) {
                         float* p = out.row(y);
                         for (int x = 0; x < R.width(); ++x) p[(size_t)x * out.nch() + k] = 0.0f;
@@ -1230,6 +1306,27 @@ public:
                 for (size_t i = 0; i < acc.size(); ++i) acc[i] += tmp.data[i];
             }
             for (size_t i = 0; i < acc.size(); ++i) out.data[i] = (float)(acc[i] / times.size());
+        }
+        if (surface) {
+            // The painted patch, premultiplied by the strokes' (and shapes') alpha (#20): what merged over
+            // the plate gives back the painted picture exactly. The painted picture already has the plate
+            // blended in at the soft edges (stroke over plate), so the patch is that picture less the plate
+            // under the uncovered part, painted - plate x (1 - alpha). (Multiplying the painted picture by
+            // the alpha counted the edges twice: merged back, they came out slightly off.)
+            const int iA = out.ch("A"), nch = out.nch(), W = R.width();
+            std::vector<std::pair<int, int>> ks;  // (out channel, plate channel)
+            for (const auto& o : outChannels())
+                if (o != "A" && out.ch(o) >= 0) ks.push_back({out.ch(o), bg ? bg->ch(o) : -1});
+            for (int y = R.y1; y < R.y2; ++y) {
+                float* p = out.row(y);
+                for (int x = 0; x < W; ++x, p += nch) {
+                    const float keep = 1.0f - p[iA];
+                    for (auto [k, bc] : ks) {
+                        const float plate = bc >= 0 && bg->bounds.contains(R.x1 + x, y) ? bg->at(R.x1 + x, y, bc) : 0.0f;
+                        p[k] -= plate * keep;
+                    }
+                }
+            }
         }
         // clip to: outside it the output channels are what came in
         const std::string clip = params.str("clip_to", "no clip");
@@ -1268,6 +1365,15 @@ public:
 
 private:
     bool paint_;
+
+    // RotoPaint with "replace" and an alpha in its output: the strokes work on the painted picture
+    // (the input, with every stroke before them), and what comes out is the painted patch with the
+    // strokes' alpha, premultiplied - a clone, blur or smear patch ready to merge over the plate (#20). (Without an alpha, "replace" keeps its old meaning: only the strokes.)
+    bool surfaceReplace() const {
+        if (!paint_ || !params.flag("replace", false)) return false;
+        const auto outs = outChannels();
+        return outs.size() > 1 && std::find(outs.begin(), outs.end(), "A") != outs.end();
+    }
 
     // ---- what a frame draws, worked out once and shared by all its tiles: which items are shown,
     // and each stroke's points (through its transforms) and bounds in pixels at the render scale.
@@ -1328,7 +1434,8 @@ private:
 
     // Draw every item over `img` (which holds the background already).
     // Shapes are evaluated at `t` (a motion-blur sample); lifetimes and strokes use the frame.
-    void composite(RenderArgs& a, Image& img, const Image* bg, const Image* bg1, double t) const {
+    // upto: only the items before this one (a clone from the painted picture under a stroke).
+    void composite(RenderArgs& a, Image& img, const Image* bg, const Image* bg1, double t, size_t upto = (size_t)-1) const {
         const double sc = a.engine.scale();
         const Box& R = a.region;
         const int nch = img.nch(), W = R.width();
@@ -1341,7 +1448,7 @@ private:
         const int iA = img.ch("A"), iR = img.ch("R"), iG = img.ch("G"), iB = img.ch("B");
         std::vector<float> cov;
         const auto fl = frameList(a.engine, a.frame);
-        for (size_t idx = 0; idx < items().size(); ++idx) {
+        for (size_t idx = 0; idx < items().size() && idx < upto; ++idx) {
             if (idx >= fl->shown.size() || !fl->shown[idx]) continue;
             const json& s = items()[idx];
             if (fl->strokes[idx] && fl->strokes[idx]->box.intersect(R).empty()) continue;  // a stroke nowhere near this tile
@@ -1351,7 +1458,7 @@ private:
                 for (size_t k = 0; k < 4 && k < s["color"].size(); ++k)
                     col[k] = (float)params::evalScalar(s["color"][k], a.frame, 1.0);
             if (roto::isStroke(s)) {
-                if (fl->strokes[idx]) paintStroke(a, img, bg, bg1, s, *fl->strokes[idx], opacity, col, outIdx);
+                if (fl->strokes[idx]) paintStroke(a, img, bg, bg1, s, *fl->strokes[idx], opacity, col, outIdx, idx);
                 continue;
             }
             const bool open = !s.value("closed", true);
@@ -1361,7 +1468,7 @@ private:
             const bool featherOn = s.value("feather_on", true);
             const double feather = featherOn ? params::evalScalar(s.value("feather", json(0.0)), a.frame, 0.0) * sc : 0.0;
             if (!featherOn)
-                for (auto& p : curve) p.fx = p.fy = p.df = 0;
+                for (auto& p : curve) p.fx = p.fy = p.df = p.flx = p.fly = p.frx = p.fry = 0;
             const double falloff = params::evalScalar(s.value("falloff", json(1.0)), a.frame, 1.0);
             const int ftype = roto::featherType(s.value("feather_type", std::string("smooth")));
             const bool invert = s.value("invert", false);
@@ -1413,15 +1520,19 @@ private:
     }
 
     // Where a clone / reveal stroke takes its pixels: which input, at which frame.
+    // "fg": the painted picture - the bg input with every stroke and shape under this one (#166), as
+    // the viewer shows it while painting.
     struct CloneSource {
         Node* in = nullptr;
         double time = 0;
+        bool fg = false;
     };
     CloneSource cloneSource(const json& s, double frame) const {
         const std::string tool = s.value("tool", std::string("paint"));
         const std::string src = s.value("source", std::string(tool == "reveal" ? "bg1" : "bg"));
         CloneSource c;
         c.in = input(src == "bg1" ? 1 : 0);
+        c.fg = src == "fg";
         const double off = s.value("time_offset", 0.0);
         c.time = s.value("time_mode", std::string("relative")) == "absolute" ? off : frame + off;
         return c;
@@ -1556,7 +1667,7 @@ private:
     }
 
     void paintStroke(RenderArgs& a, Image& img, const Image* bg, const Image* bg1, const json& s, const StrokeDraw& draw, double opacity,
-                     const float col[4], const std::vector<int>& outIdx) const {
+                     const float col[4], const std::vector<int>& outIdx, size_t idx) const {
         const double sc = a.engine.scale();
         const Box R = a.region.intersect(draw.box);  // only where the stroke can reach (the tile's part of it)
         if (R.empty()) return;
@@ -1565,9 +1676,27 @@ private:
         const std::string tool = s.value("tool", std::string("paint"));
         const double size = s.value("size", 25.0);
         const double effect = s.value("effect", 1.0);
+        // dodge / burn: the tones it works on (a weight from the pixel's value)
+        const std::string toneRange = s.value("range", std::string("all"));
+        const int toneMode = toneRange == "shadows" ? 1 : toneRange == "midtones" ? 2 : toneRange == "highlights" ? 3 : 0;
+        auto toneW = [toneMode](float t) {
+            t = std::clamp(t, 0.0f, 1.0f);
+            return toneMode == 1 ? (1 - t) * (1 - t) : toneMode == 2 ? 4 * t * (1 - t) : toneMode == 3 ? t * t : 1.0f;
+        };
         const auto& pts = draw.pts;
         const roto::Brush brush = roto::brushOf(s);
         const int iA = img.ch("A");
+        // Every stroke has an alpha, as paint does (#20): its coverage. With "replace" and no alpha out,
+        // the output starts empty, so the tools that work on the picture (blur, smear, dodge...) take it
+        // from the input. With an alpha out, they work on the painted picture as usual, and render()
+        // premultiplies the result by the alpha (surfaceReplace).
+        const bool surface = surfaceReplace();
+        const bool replaced = params.flag("replace", false) && !surface;
+        auto under = [&](int k, int x, int y, float here) {  // what the tool works on at a pixel
+            if (!replaced) return here;
+            const int bc = bg ? bg->ch(img.channels[k]) : -1;
+            return bc >= 0 && bg->bounds.contains(x, y) ? bg->at(x, y, bc) : 0.0f;
+        };
 
         if (tool == "smear") {  // drag the picture along the stroke, dab by dab
             const auto dabs = roto::strokeDabs(pts, sc, brush);
@@ -1589,7 +1718,9 @@ private:
                             const Box& T = a.region;  // (what img holds)
                             const bool inside = sx >= T.x1 && sx < T.x2 && sy >= T.y1 && sy < T.y2;
                             const int bc = bg ? bg->ch(img.channels[k]) : -1;
-                            const float src = inside ? sampleBilinear(img, k, sx, sy) : bc >= 0 ? sampleBilinear(*bg, bc, sx, sy) : px[k];
+                            const float src = k == iA ? 1.0f
+                                              : inside && !replaced ? sampleBilinear(img, k, sx, sy)
+                                              : bc >= 0 ? sampleBilinear(*bg, bc, sx, sy) : px[k];
                             px[k] = src * w + px[k] * (1 - w);
                         }
                     }
@@ -1623,7 +1754,17 @@ private:
                     bx1 = std::min(bx1, sx), by1 = std::min(by1, sy), bx2 = std::max(bx2, sx), by2 = std::max(by2, sy);
                 }
                 const Box need((int)std::floor(bx1) - 2, (int)std::floor(by1) - 2, (int)std::ceil(bx2) + 2, (int)std::ceil(by2) + 2);
-                if (s.value("align", std::string()) == "flow" && cs.time != a.frame) {
+                if (cs.fg) {  // the painted picture over the source region: the input, then the items under this one
+                    RenderArgs a2{a.engine, cs.time, need};
+                    ImagePtr b0 = a.fetch(cs.in, need, cs.time);
+                    ImagePtr b1 = paint_ && input(1) ? a.fetch(input(1), need, cs.time) : nullptr;
+                    auto under = std::make_shared<Image>(need, img.channels);
+                    std::vector<float> zero(img.channels.size(), 0.0f);
+                    under->fill(zero.data());
+                    if (b0) under->copyFrom(*b0);
+                    composite(a2, *under, b0.get(), b1.get(), cs.time, idx);
+                    srcImg = under;
+                } else if (s.value("align", std::string()) == "flow" && cs.time != a.frame) {
                     // the whole stroke's source region (so tiles share one flow), warped onto this frame
                     double wx1 = 1e30, wy1 = 1e30, wx2 = -1e30, wy2 = -1e30;
                     const Box& D = draw.box;
@@ -1688,9 +1829,12 @@ private:
                     const std::string& chn = img.channels[k];
                     const bool alpha = k == iA;
                     float src;
-                    if (tool == "eraser") {
+                    const float here = under(k, px, y, p[k]);
+                    if (tool == "eraser") {  // back to the input (replace: to nothing)
                         int bc = bg ? bg->ch(chn) : -1;
-                        src = bc >= 0 && bg->bounds.contains(px, y) ? bg->at(px, y, bc) : 0.0f;
+                        src = !replaced && !(surface && alpha) && bc >= 0 && bg->bounds.contains(px, y) ? bg->at(px, y, bc) : 0.0f;
+                    } else if (alpha && tool != "paint") {
+                        src = 1.0f;  // (the stroke's coverage, as paint's: also a clone of an RGB plate read with alpha 0)
                     } else if (tool == "clone" || tool == "reveal") {
                         const int bc = srcImg ? srcImg->ch(chn) : -1;
                         if (bc < 0) src = 0.0f;
@@ -1703,17 +1847,17 @@ private:
                         }
                     } else if (tool == "repair") {
                         const int pc = prevImg ? prevImg->ch(chn) : -1, nc2 = nextImg ? nextImg->ch(chn) : -1;
-                        const float a0 = p[k], a1 = pc >= 0 ? prevImg->at(px, y, pc) : p[k], a2 = nc2 >= 0 ? nextImg->at(px, y, nc2) : p[k];
+                        const float a0 = here, a1 = pc >= 0 ? prevImg->at(px, y, pc) : here, a2 = nc2 >= 0 ? nextImg->at(px, y, nc2) : here;
                         src = std::max(std::min(a0, a1), std::min(std::max(a0, a1), a2));  // the median
                     } else if (tool == "blur") {
-                        src = blurred.empty() ? p[k] : blurred[((size_t)(y - R.y1) * W + x) * nch + k];
+                        src = blurred.empty() ? here : blurred[((size_t)(y - R.y1) * W + x) * nch + k];
                     } else if (tool == "sharpen") {  // the detail pushed: p + (p - blurred) * effect
-                        const float bl = blurred.empty() ? p[k] : blurred[((size_t)(y - R.y1) * W + x) * nch + k];
-                        src = alpha ? p[k] : p[k] + (p[k] - bl) * (float)effect;
+                        const float bl = blurred.empty() ? here : blurred[((size_t)(y - R.y1) * W + x) * nch + k];
+                        src = here + (here - bl) * (float)effect;
                     } else if (tool == "dodge") {  // brighter
-                        src = alpha ? p[k] : p[k] * (1.0f + 0.5f * (float)effect);
+                        src = here * (1.0f + 0.5f * (float)effect * toneW(here));
                     } else if (tool == "burn") {  // darker
-                        src = alpha ? p[k] : p[k] * std::max(0.0f, 1.0f - 0.5f * (float)effect);
+                        src = here * std::max(0.0f, 1.0f - 0.5f * (float)effect * toneW(here));
                     } else {  // paint: colour premultiplied by the brush alpha
                         src = chn == "A" ? col[3] : chn == "R" ? col[0] * col[3] : chn == "G" ? col[1] * col[3]
                               : chn == "B" ? col[2] * col[3] : 0.0f;

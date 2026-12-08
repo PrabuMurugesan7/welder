@@ -285,6 +285,7 @@ void registerSplineFlow();
 void registerToolkitNodes();
 void registerViewerNode();
 void registerColorExtraNodes();
+void registerChannelKeyNodes();
 void registerFilterExtraNodes();
 void registerTimeExtraNodes();
 void registerDrawExtraNodes();
@@ -355,6 +356,7 @@ void registerBuiltinNodes() {
     registerToolkitNodes();
     registerViewerNode();
     registerColorExtraNodes();
+    registerChannelKeyNodes();
     registerFilterExtraNodes();
     registerTimeExtraNodes();
     registerDrawExtraNodes();

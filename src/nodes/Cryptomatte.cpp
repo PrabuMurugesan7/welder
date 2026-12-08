@@ -278,7 +278,7 @@ std::vector<std::string> layerNames(const ChannelSet& cs, const std::vector<std:
         const std::string prefix = channel.substr(0, dot - 2);
         const std::string normalized = normName(prefix);
         const auto tail = normalized.substr(normalized.rfind('.') + 1);
-        const bool isCrypto = tail.rfind("crypto", 0) == 0 || tail == "actorhitproxymask" ||
+        const bool isCrypto = tail.find("crypto") != std::string::npos || tail == "actorhitproxymask" ||
                               std::find(declared.begin(), declared.end(), prefix) != declared.end();
         if (!isCrypto) continue;  // numbered beauty/AOV layers must still filter as image data
         if (std::find(names.begin(), names.end(), prefix) == names.end() && !layerAt(cs, prefix).id.empty())
@@ -329,7 +329,10 @@ namespace {
 
 class CryptomatteNode : public Node {
 public:
-    int maxInputs() const override { return 1; }
+    // a second input, "ids": the cryptomatte layers come from there (another file of the same shot),
+    // the picture from the first
+    int maxInputs() const override { return 2; }
+    std::string inputLabel(int i) const override { return i == 1 ? "ids" : ""; }
     ChannelSet channels(Engine& e, double f) override {
         ChannelSet c = input(0) ? e.channels(input(0), f) : rgbaChannels();
         c = unionChannels(c, rgbaChannels());
@@ -339,8 +342,8 @@ public:
     void render(RenderArgs& a, Image& out) override {
         std::fill(out.data.begin(), out.data.end(), 0.0f);
         if (!input(0)) return;
-        ImagePtr src = a.fetch(input(0), a.region);
-        out.copyFrom(*src);
+        out.copyFrom(*a.fetch(input(0), a.region));
+        ImagePtr src = a.fetch(input(1) ? input(1) : input(0), a.region);
         std::string layer = params.str("layer", "cryptoobject");
         Layer L = findLayer(src->channels, layer);
         if (L.id.empty())
@@ -354,7 +357,7 @@ public:
             }
             throw RenderError(name + ": the input has no " + layer + "00 channels" +
                               (seen.empty() ? std::string(" (enable cryptomatte on the render, and pick its layer)")
-                                            : " (it has: " + seen + "; pick the matching layer)"));
+                                            : " (it has: " + seen + "; pick it in the layer menu)"));
         }
         std::vector<uint32_t> ids;
         for (auto& e : splitList(params.str("matte_list", ""))) {

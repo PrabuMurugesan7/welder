@@ -52,14 +52,14 @@ updates per second.
 
 ## Download (public beta)
 
-**Welder 0.2.6** is the current public test build. Get it from the
+**Welder 0.3.2** is the current public test build. Get it from the
 [Releases page](https://github.com/weldereffects/welder/releases).
 
 | Platform | Download | Needs |
 |---|---|---|
-| Windows 10 / 11, x64 | `welder-0.2.6-win64.zip` (includes .nk import and the RIFE node) | an OpenGL 3.3 GPU; Vulkan for GPU nodes and RIFE |
-| Linux x86_64 | `welder-0.2.6-linux-x86_64.tar.gz` (includes the RIFE node) | glibc 2.28 or newer (Rocky / Alma / RHEL 8 and 9, Ubuntu 20.04, Debian 11 or later), X11 or XWayland |
-| macOS 11 or later | `welder-0.2.6-macos-arm64.zip` (Apple silicon) or `welder-0.2.6-macos-x86_64.zip` (Intel) | not signed yet: right-click Welder.app, **Open**, the first time |
+| Windows 10 / 11, x64 | `welder-0.3.2-win64.zip` (includes .nk import and the RIFE node) | an OpenGL 3.3 GPU; Vulkan for GPU nodes and RIFE |
+| Linux x86_64 | `welder-0.3.2-linux-x86_64.tar.gz` (includes the RIFE node) | glibc 2.28 or newer (Rocky / Alma / RHEL 8 and 9, Ubuntu 20.04, Debian 11 or later), X11 or XWayland |
+| macOS 11 or later | `welder-0.3.2-macos-arm64.zip` (Apple silicon) or `welder-0.3.2-macos-x86_64.zip` (Intel) | not signed yet: right-click Welder.app, **Open**, the first time |
 
 **Windows:** before unzipping, right-click the zip, Properties, tick **Unblock**, OK. The build
 isn't code-signed yet, so Windows may still say "Windows protected your PC": click **More info**,
@@ -73,6 +73,12 @@ shows **Update available** at the top right of the menu bar; **Help › Check fo
 Unzip the new version anywhere: settings and the ML setup aren't kept in the Welder folder, so it
 picks them up (models you put in the old folder's `models\` by hand: move them across). Turn the
 check off in **Edit › Preferences › Updates**, or with `WELDER_NO_UPDATE_CHECK=1` on offline machines.
+
+**Dev mode:** to try a fix before it's released, **Edit › Preferences › Dev mode** installs the CI build
+of a pull request, of `main` or of a commit (Windows and Linux) into your Welder folder. It needs a
+GitHub token that can read Actions builds (a fine-grained token with **Actions: Read-only** on
+`weldereffects/welder`, or a classic token with the `repo` scope; one with no scopes is refused), checks the download against GitHub's SHA-256,
+swaps in only the files that differ and keeps the originals; **Revert** puts them back.
 
 It's a beta: save often (it autosaves every 30 seconds and offers to recover after a crash) and
 don't put it on a delivery you can't redo.

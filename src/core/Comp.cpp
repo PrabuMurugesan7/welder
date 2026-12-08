@@ -6,6 +6,8 @@
 #include <algorithm>
 #include <cctype>
 #include <cmath>
+#include <cstdlib>
+#include <ctime>
 #include <fstream>
 #include <functional>
 #include <set>
@@ -86,6 +88,31 @@ std::unique_ptr<Comp> Comp::fromJson(const json& j, const std::filesystem::path&
         c->project.proxyMode = p.value("proxy_mode", false);
         c->project.proxyScale = p.value("proxy_scale", 0.5);
         c->project.projectDir = p.value("project_directory", "");
+        if (p.contains("context") && p["context"].is_object())
+            for (auto& [k, v] : p["context"].items())
+                if (v.is_string()) c->project.vars[k] = v.get<std::string>();
+        if (p.contains("edit") && p["edit"].is_object()) {
+            const json& e = p["edit"];
+            for (const char* k : {"before", "after"})
+                if (e.contains(k) && e[k].is_array())
+                    for (const json& f : e[k])
+                        if (f.is_string()) (k[0] == 'b' ? c->project.editBefore : c->project.editAfter).push_back(f.get<std::string>());
+            c->project.editHandles = e.value("handles", -1);
+            c->project.editOwnHandles = std::max(0, e.value("own_handles", 0));
+            if (e.contains("shot_handles") && e["shot_handles"].is_object())
+                for (auto& [k, v] : e["shot_handles"].items())
+                    if (v.is_number_integer()) c->project.editShotHandles[k] = std::max(0, v.get<int>());
+        }
+        if (p.contains("audio") && p["audio"].is_array())
+            for (const json& a : p["audio"]) {
+                if (!a.is_object() || !a.contains("path")) continue;
+                Project::AudioTrack t;
+                t.path = a.value("path", "");
+                t.start = a.value("start", 1.0);
+                t.gainDb = a.value("gain_db", 0.0);
+                t.mute = a.value("mute", false);
+                c->project.audio.push_back(std::move(t));
+            }
         if (p.contains("color") && p["color"].is_object()) {
             const json& cm = p["color"];
             c->project.ocioConfig = cm.value("config", c->project.ocioConfig);
@@ -107,8 +134,9 @@ std::unique_ptr<Comp> Comp::fromJson(const json& j, const std::filesystem::path&
             c->project.inPoint = p["in_out"][0].get<double>();
             c->project.outPoint = p["in_out"][1].get<double>();
         }
-        if (p.contains("audio") && p["audio"].is_object()) {
-            const auto& a = p["audio"];
+        const bool hasFileTrack = p.contains("audio_file_track") && p["audio_file_track"].is_object();
+        if (hasFileTrack || (p.contains("audio") && p["audio"].is_object())) {
+            const auto& a = hasFileTrack ? p["audio_file_track"] : p["audio"];
             c->project.audioFile = a.value("file", "");
             c->project.audioStart = a.value("start", 1.0);
             c->project.audioGainDb = a.value("gain_db", 0.0);
@@ -231,13 +259,29 @@ json Comp::toJson() const {
     if (project.proxyMode) p["proxy_mode"] = true;
     if (project.proxyScale != 0.5) p["proxy_scale"] = project.proxyScale;
     if (!project.projectDir.empty()) p["project_directory"] = project.projectDir;
+    if (!project.vars.empty()) p["context"] = project.vars;
+    if (!project.editBefore.empty() || !project.editAfter.empty() || project.editHandles != -1) {
+        p["edit"] = {{"before", project.editBefore}, {"after", project.editAfter}, {"handles", project.editHandles}};
+        if (!project.editShotHandles.empty()) p["edit"]["shot_handles"] = project.editShotHandles;
+        if (project.editOwnHandles > 0) p["edit"]["own_handles"] = project.editOwnHandles;
+    }
+    if (!project.audio.empty()) {
+        json a = json::array();
+        for (const auto& t : project.audio) {
+            json e = {{"path", t.path}, {"start", t.start}};
+            if (t.gainDb != 0) e["gain_db"] = t.gainDb;
+            if (t.mute) e["mute"] = true;
+            a.push_back(std::move(e));
+        }
+        p["audio"] = std::move(a);
+    }
     p["color"] = {{"config", project.ocioConfig}, {"working", project.workingSpace}, {"integer", project.integerSpace},
                   {"display", project.viewerDisplay}, {"view", project.viewerView}};
     if (project.hasInOut) p["in_out"] = {project.inPoint, project.outPoint};
     if (project.timelineRange != "global" || project.customFirst != 1 || project.customLast != 100)
         p["timeline"] = {{"range", project.timelineRange}, {"custom", {project.customFirst, project.customLast}}};
     if (!project.audioFile.empty())
-        p["audio"] = {{"file", project.audioFile}, {"start", project.audioStart}, {"gain_db", project.audioGainDb},
+        p[project.audio.empty() ? "audio" : "audio_file_track"] = {{"file", project.audioFile}, {"start", project.audioStart}, {"gain_db", project.audioGainDb},
                       {"mute", project.audioMute}};
     if (!p.empty()) j["project"] = p;
     j["nodes"] = json::array();
@@ -449,8 +493,57 @@ std::string absolutePath(const std::string& p) {
     return ec ? p : a.string();
 }
 
+std::string Comp::expandVars(const std::string& in) const {
+    if (in.find("${") == std::string::npos) return in;
+    auto lookup = [&](const std::string& name, std::string& out) {
+        std::string up = name;
+        for (auto& ch : up) ch = (char)std::toupper((unsigned char)ch);
+        if (const char* e = std::getenv(("WELDER_" + up).c_str()); e && *e) return out = e, true;
+        if (auto it = project.vars.find(name); it != project.vars.end()) return out = it->second, true;
+        const std::string stem = scriptPath.empty() ? "" : std::filesystem::path(scriptPath).stem().string();
+        if (name == "comp") return out = stem, !stem.empty();
+        if (name == "version") {  // the last v<digits> in the comp's name, as written (v003 -> 003)
+            for (size_t i = stem.size(); i-- > 0;)
+                if ((stem[i] == 'v' || stem[i] == 'V') && i + 1 < stem.size() && std::isdigit((unsigned char)stem[i + 1])) {
+                    size_t j = i + 1;
+                    while (j < stem.size() && std::isdigit((unsigned char)stem[j])) ++j;
+                    return out = stem.substr(i + 1, j - i - 1), true;
+                }
+            return false;
+        }
+        if (name == "user") {
+            const char* u = std::getenv("USER");
+            if (!u || !*u) u = std::getenv("USERNAME");
+            return u && *u ? (out = u, true) : false;
+        }
+        if (name == "date") {
+            std::time_t t = std::time(nullptr);
+            char b[16];
+            std::strftime(b, sizeof b, "%Y%m%d", std::localtime(&t));
+            return out = b, true;
+        }
+        if (name == "project" && !project.name.empty()) return out = project.name, true;
+        if (const char* e = std::getenv(name.c_str()); e && *e) return out = e, true;
+        return false;
+    };
+    std::string r;
+    for (size_t i = 0; i < in.size();) {
+        if (in.compare(i, 2, "${") == 0) {
+            const size_t e = in.find('}', i + 2);
+            std::string v;
+            if (e != std::string::npos && lookup(in.substr(i + 2, e - i - 2), v)) {
+                r += v;
+                i = e + 1;
+                continue;
+            }
+        }
+        r += in[i++];
+    }
+    return r;
+}
+
 std::filesystem::path Comp::projectBaseDir() const {
-    const auto& dir = project.projectDir;
+    const auto dir = expandVars(project.projectDir);
     if (dir.empty()) return baseDir;
     // Keep a foreign POSIX root intact on Windows until its full path can be mapped.
     if (dir.front() == '/' || isAbsolutePath(dir)) return dir;
@@ -458,7 +551,7 @@ std::filesystem::path Comp::projectBaseDir() const {
 }
 
 std::string Comp::resolvePath(const std::string& original) const {
-    const std::string mapped = netpath::substitute(original);
+    const std::string mapped = netpath::substitute(expandVars(original));
     if (mapped.empty() || isAbsolutePath(mapped)) return mapped;
     const auto base = projectBaseDir();
     if (base.empty()) return mapped;

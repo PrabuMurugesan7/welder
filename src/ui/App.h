@@ -32,6 +32,7 @@
 #include "core/DiskCache.h"
 #include "core/Engine.h"
 #include "core/Update.h"
+#include "core/DevMode.h"
 
 namespace strata::ui {
 
@@ -55,6 +56,7 @@ struct ViewResult {
     bool fromDisk = false;  // read back from the disk cache
     uint64_t serial = 0;    // increments with each finished render
     uint64_t content = 0;   // what it shows (the node and all upstream, B, the project): see App::viewStamp
+    bool whole = false;     // all of the image is in `image` (the region asked for didn't crop it)
 };
 
 struct TrackStatus {
@@ -140,6 +142,7 @@ public:
     std::set<std::string> panelsToExpand;   // just opened: shown expanded (even if collapsed before), the bin brought forward
     std::set<std::string> panelsCollapsed;  // panels folded in the bin: their viewer overlays and tools are off (#29)
     std::set<std::string> panelsFloating;   // panels floating in windows of their own (open, like the bin's)
+    int editHandlesDefault = 8;             // edit mode: frames of the shots around this one (Preferences, #166)
     bool floatNewPanels = false;            // the bin's lock (#105): panels opened from now on float instead
     std::set<std::string> panelsToDock;     // floating panels reopened in the unlocked bin
     std::vector<std::string> panelsToFloat; // opened while locked: the properties panel floats them next frame
@@ -156,7 +159,7 @@ public:
     uint64_t compLoads = 0;   // bumps when a comp is opened or a new one started (Python callbacks)
     uint64_t compSaves = 0;   // bumps on each save
     // Record the current state for undo (call at the start of a gesture).
-    void checkpoint();
+    void checkpoint(bool viewerPipes = false);  // viewerPipes: undoing it re-routes the viewers too (#46)
     // The same in two halves, for changes that come in over time (a Python script): the state
     // before, then once it is over, one undo step back to it.
     std::string undoState() const { return snapshot(); }
@@ -201,7 +204,9 @@ public:
     bool rendering() const { return busy_; }
     // What the viewer shows: a region in full-resolution pixels (empty = the
     // whole format) and the render scale it needs. Re-renders when it changes.
-    void setViewWindow(const Box& region, double scale);
+    // exact: the viewer shows a region of interest (ROI): the read-ahead replaces cached frames that hold
+    // much more than it (the whole image, from before ROI went on) with ROI-sized ones (#126)
+    void setViewWindow(const Box& region, double scale, bool exact = false);
     // Called from the render thread when a new result is ready (wake the UI).
     std::function<void()> onResult;
     // Time of the last finished full-quality pass, for the status line.
@@ -250,7 +255,17 @@ public:
     bool askMatchProject = true;  // the setting: offer to match the project to a new script's first Read
     bool rightAnglePipes = false; // the setting: node graph pipes drawn with square corners
     bool altDragCuts = true;      // the setting: Alt+drag in the node graph cuts pipes (off: it pans)
+    bool sidePorts = true;        // the setting: A and mask inputs on the side facing their source (B stays on top)
+    bool newNodeOnA = false;      // the setting: a new Merge-type node takes the selected node on its A input (#174), else B
+    float graphSnapPx = 16;       // the setting: how near (screen px) a dragged node snaps into line with its pipes
+    bool graphHorizontal = false; // the setting: the node graph flows left to right (inputs on the left, output on the right)
+    bool curvedPipes = false;     // the setting: node graph pipes drawn as smooth curves (wins over right-angle pipes)
+    bool pipeChannels = false;    // the setting: each pipe names the channels flowing down it (rgba, rgb+depth...)
+    bool nodeTimes = false;       // the setting: each node shows its own render time from the last viewer render
     int rotoShowPoints = 0;       // the setting: roto points shown on the selected / current / hovered shapes (0) or on all (1)
+    bool autoProxy = true;        // the setting: quick low-res previews of slow renders while you work (viewer toolbar, #126)
+    std::string up3d = "y";      // 3D viewer up axis: "y" or "z" (the viewer's own views; the scene is unchanged)
+    std::string nav3d = "maya";  // 3D viewer mouse: "maya" (Alt + buttons; middle pans) or "blender" (middle orbits, Shift pans, Ctrl zooms)
     bool middleDragZooms = false; // the setting: a middle-button drag zooms (tablets without a wheel); Alt+middle-drag always does
     bool matchArmed = false;      // this script has had no media yet (the first Read's file brings the offer)
     double playbackCacheGB = 0;  // the setting; 0 = automatic (a quarter of the RAM, 3..64 GB)
@@ -293,6 +308,11 @@ public:
     std::string updateSkip;       // "Skip this version": no banner until a newer one than this
     update::Release updateFound;  // the newest newer release the last check found (version "": none)
     update::Checker updateChecker;
+    // ---- dev mode: a PR's / main's CI build swapped into this install (core/DevMode.h; Preferences > Dev mode)
+    std::string devRoot;   // this install ("" when not running from an unpacked release)
+    std::string devLabel;  // the dev build installed ("PR #157 @ acf4067"; "": the release as shipped)
+    devmode::Fetcher devFetcher;
+    bool restartAfterQuit = false;  // start Welder again once it has closed (to use new files)
 
     // ------------------------------------------------------------ batch rendering
     // Render Write nodes for a frame range: all enabled ones, or only `names`.
@@ -530,6 +550,7 @@ private:
         std::string compare;
         size_t bytes = 0;
         uint64_t content = 0;  // ViewResult::content: an edit that leaves it the same keeps the frame
+        uint64_t checked = 0;  // editGen_ its content was last checked at (revalStep)
     };
     bool servesView(const CachedFrame& c, double scale, const Box& region, const std::string& compare) const;  // resM_ held
     std::map<std::pair<std::string, int>, CachedFrame> frameCache_;  // (node, frame), guarded by resM_
@@ -569,6 +590,10 @@ private:
     Box viewRegion_;            // full-res pixels; empty = whole format
     double viewScale_ = 1.0;
     std::atomic<bool> busy_{false};
+    std::atomic<bool> viewExact_{false};  // setViewWindow's `exact`
+    std::atomic<bool> mainPlayRender_{false};  // the worker renders the frame playback waits for itself (#46)
+    std::atomic<bool> slowFrames_{false};      // the viewed node's frames take over a second at the view's scale
+    std::atomic<bool> playPrimed_{false};      // since Play, the worker has shown a frame (the read-ahead waits till then)
     std::atomic<bool> passIsRefine_{false};
     std::atomic<bool> passIsPreview_{false};
     std::atomic<bool> gesture_{false};
@@ -591,6 +616,8 @@ private:
     // The content of a viewer image (under the comp lock): the node's hash (its knobs and everything
     // upstream, at that scale), B's when comparing, and the project settings images depend on.
     uint64_t viewStamp(Engine& eng, Node* n, Node* b, double f, double sc);
+    std::atomic<bool> revalPending_{false}, revalBusy_{false};  // cached frames an edit left to check
+    bool revalStep(Engine& eng, double budgetMs);  // comp locked; true when all are checked
     void revalidateFrames();  // after an edit (exclusive lock held): cached frames it didn't change stay
     std::thread::id uiThread_;
     std::atomic<int64_t> passStartMs_{0};

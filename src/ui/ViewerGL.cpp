@@ -93,6 +93,7 @@ struct Program {
     bool failed = false;
     GLint uProj = -1, uTex = -1, uGain = -1, uGamma = -1, uSaturation = -1, uTransfer = -1, uChannel = -1, uMatte = -1, uRaw = -1;
     GLint uChecker=-1,uClipping=-1;
+    GLint uPaint = -1, uPaintRGB = -1;
     std::vector<std::pair<GLuint, GLenum>> luts;  // texture, target (units 1..n)
     std::vector<GLint> lutSamplers;
 };
@@ -130,6 +131,8 @@ uniform int Matte;
 uniform int Checker;
 uniform int Clipping;
 uniform int Raw;
+uniform int Paint;      // a paint stroke's preview: PaintRGB over the picture by Frag_A, in the working space
+uniform vec3 PaintRGB;  // (premultiplied by the brush colour's alpha)
 out vec4 Out_Color;
 )";
 const char* kSrgbDisplay = R"(
@@ -143,15 +146,19 @@ vec4 OCIODisplay(vec4 c) {
 const char* kFSMain = R"(
 void main() {
     vec4 c = texture(Texture, Frag_UV);
+    if (Paint != 0) {  // as the render will blend it: linear light, then the display transform (#166)
+        c.rgb = PaintRGB * Frag_A + c.rgb * (1.0 - Frag_A);
+        c.a = Frag_A + c.a * (1.0 - Frag_A);
+    }
     float alpha = clamp(c.a, 0.0, 1.0);
     vec3 rgb = Checker != 0 && Channel == 0 ? (alpha > 1e-6 ? c.rgb / alpha : vec3(0.0)) : c.rgb;
-    rgb = mix(vec3(dot(rgb, vec3(0.2126, 0.7152, 0.0722))), rgb, Saturation);
     if (Channel == 1) rgb = vec3(c.r);
     else if (Channel == 2) rgb = vec3(c.g);
     else if (Channel == 3) rgb = vec3(c.b);
     else if (Channel == 4) rgb = vec3(c.a);
     else if (Channel == 5) rgb = vec3(dot(c.rgb, vec3(0.2126, 0.7152, 0.0722)));
     rgb *= Gain;
+    if (Channel == 0 && Saturation != 1.0) rgb = mix(vec3(dot(rgb, vec3(0.2126, 0.7152, 0.0722))), rgb, Saturation);
     bool clipped = any(lessThan(rgb, vec3(0.0))) || any(greaterThan(rgb, vec3(1.0)));
     if (Gamma != 1.0) rgb = pow(max(rgb, vec3(0.0)), vec3(1.0 / Gamma));
     // a matte is data: 1 is white, not what the view transform makes of scene white (ACES: ~0.8 grey)
@@ -170,7 +177,7 @@ void main() {
     if (Clipping != 0 && clipped && mod(gl_FragCoord.x + gl_FragCoord.y, 10.0) < 4.0)
         outc = mix(outc, vec3(1.0, 0.45, 0.08), 0.85);
     if (Matte != 0) outc = mix(outc, vec3(1.0, 0.25, 0.25), clamp(c.a, 0.0, 1.0) * 0.5);  // M: alpha as a red overlay
-    Out_Color = vec4(outc, Frag_A);
+    Out_Color = vec4(outc, Paint != 0 ? 1.0 : Frag_A);
 }
 )";
 
@@ -259,6 +266,8 @@ Program* program(const std::shared_ptr<const color::GpuShader>& ocio) {
     P.uChecker = pGetUniformLocation(p, "Checker");
     P.uClipping = pGetUniformLocation(p, "Clipping");
     P.uRaw = pGetUniformLocation(p, "Raw");
+    P.uPaint = pGetUniformLocation(p, "Paint");
+    P.uPaintRGB = pGetUniformLocation(p, "PaintRGB");
     if (ocio) {
         GLint prevTex = 0;
         glGetIntegerv(GL_TEXTURE_BINDING_2D, &prevTex);
@@ -296,6 +305,8 @@ void bindDisplayProgram(const ImDrawList*, const ImDrawCmd* cmd) {
     pUniform1i(P->uChecker, g_params.checkerboard);
     pUniform1i(P->uClipping, g_params.clippingWarning);
     pUniform1i(P->uRaw, g_params.raw);
+    if (P->uPaint >= 0) pUniform1i(P->uPaint, g_params.paint);
+    if (P->uPaintRGB >= 0) pUniform3f(P->uPaintRGB, g_params.paintRGB[0], g_params.paintRGB[1], g_params.paintRGB[2]);
     if (!P->luts.empty()) {
         for (size_t i = 0; i < P->luts.size(); ++i) {
             pActiveTexture(kTexture0 + 1 + (GLenum)i);

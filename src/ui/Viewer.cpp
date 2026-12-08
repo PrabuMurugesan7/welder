@@ -11,12 +11,16 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <functional>
+#include <map>
 #include <set>
 
 #include "GL.h"
 #include "Panels.h"
+#include "PanelKit.h"
 #include "nodes/Cryptomatte.h"
 #include "nodes/NodeUtils.h"
+#include "nodes/Track.h"
 #include "color/Color.h"
 #include "ViewerGL.h"
 #include "imgui_internal.h"
@@ -297,11 +301,27 @@ static ImVec2 sideOffset(const ViewerState& v) {
     return ImVec2(0, 0);
 }
 
+// Dual view (D): where the second copy of the image goes, in image pixels
+static ImVec2 dualOffset(const ViewerState& v) {
+    const Format& f = v.res.format;
+    if (v.dual == 1) return ImVec2((float)(f.width + std::max(8, f.width / 50)), 0);
+    if (v.dual == 2) return ImVec2(0, -(float)(f.height + std::max(8, f.height / 50)));
+    return ImVec2(0, 0);
+}
+
+// The pixel aspect the viewer draws with: the image's (a Read of anamorphic footage, else the
+// project's), when the toolbar's PAR is on
+float viewerPar(const ViewerState& v) {
+    const double p = v.res.format.pixelAspect;
+    return v.correctPixelAspect && p > 0.01 && p < 100 ? (float)p : 1.0f;
+}
+
 void viewerFit(ViewerState& v, ImVec2 size) {
     const Format& f = v.res.format;
     if (f.width <= 0 || f.height <= 0 || size.x < 10 || size.y < 10) return;
-    const ImVec2 off = sideOffset(v);
-    const float w = (f.width + std::fabs(off.x)) * viewerPixelAspect(v), h = f.height + std::fabs(off.y);
+    ImVec2 off = sideOffset(v);
+    if (off.x == 0 && off.y == 0) off = dualOffset(v);
+    const float w = (f.width + std::fabs(off.x)) * viewerPar(v), h = f.height + std::fabs(off.y);
     v.zoom = std::min((size.x - 40) / w, (size.y - 40) / h);
     v.zoom = std::max(v.zoom, 0.01f);
     v.pan = ImVec2(f.width * 0.5f + off.x * 0.5f, f.height * 0.5f + off.y * 0.5f);
@@ -310,9 +330,75 @@ void viewerFit(ViewerState& v, ImVec2 size) {
 
 // The viewer's display transform: the comp's working space through the
 // display / view chosen in the toolbar (stored with the comp, as is standard viewer process).
+// Welder's own tone-mapped views, beside the OCIO config's: an AgX-style view (log encoding in a
+// slightly inset gamut, a sigmoid, then out again: highlights desaturate towards white instead of
+// skewing in hue) and a filmic-style log + S-curve. Written from the published descriptions of the
+// methods; the input is the working space, taken to linear Rec.709 first.
+const char* kAgxView = "AgX (Welder)";
+const char* kFilmicView = "Filmic (Welder)";
+static std::shared_ptr<const color::GpuShader> toneView(const std::string& view, const std::string& working) {
+    static std::map<std::string, std::shared_ptr<const color::GpuShader>> made;
+    const std::string key = "welder:" + view + "|" + working;
+    if (auto it = made.find(key); it != made.end()) return it->second;
+    std::string w = working;
+    for (auto& ch : w) ch = (char)std::tolower((unsigned char)ch);
+    // working -> linear Rec.709 (columns: GLSL mat3 is column-major)
+    std::string toRec709 = "mat3(1.0)";
+    if (w.find("acescg") != std::string::npos || w.find("ap1") != std::string::npos)
+        toRec709 = "mat3(1.70505, -0.13026, -0.02400, -0.62179, 1.14080, -0.12897, -0.08326, -0.01055, 1.15297)";
+    else if (w.find("aces2065") != std::string::npos || w.find("ap0") != std::string::npos)
+        toRec709 = "mat3(2.52169, -0.27648, -0.01538, -1.13413, 1.37272, -0.15298, -0.38756, -0.09624, 1.16835)";
+    std::string code = "vec3 welderToRec709(vec3 c) { return " + toRec709 + " * c; }\n";
+    if (view == kAgxView) {
+        code += R"(
+vec3 welderAgxCurve(vec3 x) {  // the sigmoid, as a polynomial over the 0-1 log range
+    vec3 x2 = x * x, x4 = x2 * x2;
+    return 15.5 * x4 * x2 - 40.14 * x4 * x + 31.96 * x4 - 6.868 * x2 * x + 0.4298 * x2 + 0.1191 * x - 0.00232;
+}
+vec4 OCIODisplay(vec4 c) {
+    const mat3 inset = mat3(0.842479062253094, 0.0423282422610123, 0.0423756549057051,
+                            0.0784335999999992, 0.878468636469772, 0.0784336,
+                            0.0792237451477643, 0.0791661274605434, 0.879142973793104);
+    const mat3 outset = mat3(1.19687900512017, -0.0528968517574562, -0.0529716355144438,
+                             -0.0980208811401368, 1.15190312990417, -0.0980434501171241,
+                             -0.0990297440797205, -0.0989611768448433, 1.15107367264116);
+    const float minEv = -12.47393, maxEv = 4.026069;
+    vec3 v = inset * max(welderToRec709(c.rgb), vec3(0.0));
+    v = clamp(log2(max(v, vec3(1e-10))), minEv, maxEv);
+    v = (v - minEv) / (maxEv - minEv);
+    v = welderAgxCurve(v);
+    v = outset * v;
+    return vec4(clamp(v, 0.0, 1.0), c.a);
+}
+)";
+    } else {
+        code += R"(
+vec4 OCIODisplay(vec4 c) {
+    // a log encoding 10 stops under to 6.5 over middle grey, an S-curve, and a gentle
+    // desaturation of the brightest values
+    vec3 l = max(welderToRec709(c.rgb), vec3(0.0));
+    float Y = dot(l, vec3(0.2126, 0.7152, 0.0722));
+    float hi = clamp((log2(max(Y, 1e-10) / 0.18) - 2.5) / 4.0, 0.0, 1.0);
+    l = mix(l, vec3(Y), hi * hi * 0.7);
+    vec3 x = clamp((log2(max(l, vec3(1e-10)) / 0.18) + 10.0) / 16.5, 0.0, 1.0);
+    vec3 p = pow(x, vec3(1.7)), q = pow(1.0 - x, vec3(1.7));
+    return vec4(clamp(p / (p + q), 0.0, 1.0), c.a);
+}
+)";
+    }
+    auto sh = std::make_shared<color::GpuShader>();
+    sh->code = code;
+    sh->key = key;
+    made[key] = sh;
+    return sh;
+}
+
 std::shared_ptr<const color::GpuShader> viewerTransform(App& app) {
-    if (!app.comp || !color::haveOCIO()) return nullptr;
+    if (!app.comp) return nullptr;
     const auto& pr = app.comp->project;
+    if (pr.viewerView == kAgxView || pr.viewerView == kFilmicView)
+        return toneView(pr.viewerView, color::haveOCIO() ? color::workingOf(app.comp.get()) : "Linear Rec.709");
+    if (!color::haveOCIO()) return nullptr;
     std::string cfg = color::configOf(app.comp.get());
     std::string d = pr.viewerDisplay.empty() ? color::defaultDisplay(cfg) : pr.viewerDisplay;
     std::string view = pr.viewerView.empty() ? color::defaultView(cfg, d) : pr.viewerView;
@@ -327,12 +413,69 @@ std::shared_ptr<const color::GpuShader> viewerTransform(App& app) {
     return sh;
 }
 
+// The two-row toolbar's second row (Look::viewerRows): gain (f/stop) with step arrows, gamma and
+// saturation, each a value field and a slider, sharing `width`; then a reset.
+template <class Drag>
+static void displaySliders(ViewerState& v, float width, Drag resettingDrag) {
+    const ImGuiStyle& st = ImGui::GetStyle();
+    const float field = 52, arrow = ImGui::GetFrameHeight(), resetW = ImGui::CalcTextSize("reset").x + st.FramePadding.x * 2;
+    const float labGain = ImGui::CalcTextSize("gain").x, labGamma = ImGui::CalcTextSize("gamma").x,
+                labSat = ImGui::CalcTextSize("saturation").x;
+    // what's left for the three sliders after the labels, fields, arrows, gaps and the reset button
+    const float fixed = labGain + labGamma + labSat + field * 3 + arrow * 2 + resetW + 4 * 3 + 2 * 2 + 4 * 3 + 14 * 3 + 6;
+    const float sw = std::max(40.0f, (width - fixed) / 3);
+    ImGui::AlignTextToFramePadding();
+    ImGui::TextDisabled("gain");
+    ImGui::SameLine(0, 4);
+    if (ImGui::ArrowButton("##fdown", ImGuiDir_Left)) v.fstop = std::floor(v.fstop + 0.001f) - (std::fabs(v.fstop - std::round(v.fstop)) < 0.001f ? 1 : 0);
+    if (ImGui::IsItemHovered()) ImGui::SetTooltip("One stop darker");
+    ImGui::SameLine(0, 2);
+    ImGui::SetNextItemWidth(field);
+    resettingDrag("##fstop", &v.fstop, 0.05f, -10.0f, 10.0f, v.fstop == 0 ? "0" : "%+.1f", 0.0f);
+    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Gain in stops (double-click: 0, Ctrl+click: type a value)");
+    ImGui::SameLine(0, 2);
+    if (ImGui::ArrowButton("##fup", ImGuiDir_Right)) v.fstop = std::ceil(v.fstop - 0.001f) + (std::fabs(v.fstop - std::round(v.fstop)) < 0.001f ? 1 : 0);
+    if (ImGui::IsItemHovered()) ImGui::SetTooltip("One stop brighter");
+    ImGui::SameLine(0, 4);
+    double d = v.fstop;
+    if (kit::tickSlider("##fstop_s", &d, -6, 6, sw)) v.fstop = (float)d;
+    ImGui::SameLine(0, 14);
+    ImGui::TextDisabled("gamma");
+    ImGui::SameLine(0, 4);
+    ImGui::SetNextItemWidth(field);
+    resettingDrag("##gamma", &v.gamma, 0.01f, 0.2f, 4.0f, "%.2f", 1.0f);
+    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Gamma (double-click: 1, Ctrl+click: type a value)");
+    ImGui::SameLine(0, 4);
+    d = v.gamma;
+    if (kit::tickSlider("##gamma_s", &d, 0.2, 5, sw, true)) v.gamma = (float)d;
+    ImGui::SameLine(0, 14);
+    ImGui::TextDisabled("saturation");
+    ImGui::SameLine(0, 4);
+    ImGui::SetNextItemWidth(field);
+    resettingDrag("##sat", &v.saturation, 0.01f, 0.0f, 4.0f, "%.2f", 1.0f);
+    if (ImGui::IsItemHovered())
+        ImGui::SetTooltip("Saturation of the displayed image (0: grey, 1: as it is; double-click: 1). Only the view changes.");
+    ImGui::SameLine(0, 4);
+    d = v.saturation;
+    if (kit::tickSlider("##sat_s", &d, 0, 2, sw)) v.saturation = (float)d;
+    ImGui::SameLine(0, 6);
+    if (ImGui::Button("reset")) {
+        v.fstop = 0;
+        v.gamma = 1;
+        v.saturation = 1;
+    }
+    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Gain 0, gamma 1, saturation 1");
+}
+
 void viewerProcessCombo(App& app) {
     if (!app.comp) return;
-    std::string cfg = color::configOf(app.comp.get());
+    const bool ocio = color::haveOCIO();
+    std::string cfg = ocio ? color::configOf(app.comp.get()) : "";
     auto& pr = app.comp->project;
-    std::string d = pr.viewerDisplay.empty() ? color::defaultDisplay(cfg) : pr.viewerDisplay;
-    std::string view = pr.viewerView.empty() ? color::defaultView(cfg, d) : pr.viewerView;
+    std::string d = !ocio ? "sRGB" : pr.viewerDisplay.empty() ? color::defaultDisplay(cfg) : pr.viewerDisplay;
+    std::string view = pr.viewerView == kAgxView || pr.viewerView == kFilmicView ? pr.viewerView
+                       : !ocio                                                  ? "sRGB"
+                       : pr.viewerView.empty() ? color::defaultView(cfg, d) : pr.viewerView;
     ImGui::SetNextItemWidth(130);
     if (ImGui::BeginCombo("##viewproc", view.c_str(), ImGuiComboFlags_HeightLarge)) {
         auto set = [&](const std::string& dd, const std::string& vv) {
@@ -342,13 +485,18 @@ void viewerProcessCombo(App& app) {
             });
         };
         if (ImGui::Selectable("Raw (linear)", view == "Raw")) set(d, "Raw");
-        for (auto& disp : color::displays(cfg)) {
-            ImGui::SeparatorText(disp.c_str());
-            ImGui::PushID(disp.c_str());
-            for (auto& vv : color::views(cfg, disp))
-                if (vv != "Raw" && ImGui::Selectable(vv.c_str(), disp == d && vv == view)) set(disp, vv);
-            ImGui::PopID();
-        }
+        if (ocio)
+            for (auto& disp : color::displays(cfg)) {
+                ImGui::SeparatorText(disp.c_str());
+                ImGui::PushID(disp.c_str());
+                for (auto& vv : color::views(cfg, disp))
+                    if (vv != "Raw" && ImGui::Selectable(vv.c_str(), disp == d && vv == view)) set(disp, vv);
+                ImGui::PopID();
+            }
+        ImGui::SeparatorText("Welder (sRGB display)");
+        if (!ocio && ImGui::Selectable("sRGB", view == "sRGB")) set("", "");
+        for (const char* tv : {kAgxView, kFilmicView})
+            if (ImGui::Selectable(tv, view == tv)) set(d, tv);
         ImGui::EndCombo();
     }
     if (ImGui::IsItemHovered())
@@ -454,7 +602,7 @@ void drawViewerGuides(ImDrawList* dl, const ViewerState& v, const ViewXf& xf) {
     const ImU32 color = IM_COL32(190, 215, 235, 210);
     if (v.maskMode) {
         constexpr double ratios[] = {4.0 / 3, 16.0 / 9, 1.85, 2.39};
-        const double ratio = ratios[v.maskAspect] * xf.pixelAspect / std::max(0.001, f.pixelAspect);
+        const double ratio = ratios[v.maskAspect] * xf.par / std::max(0.001, f.pixelAspect);
         const float w = std::min(width, (float)(height * ratio)), h = std::min(height, (float)(width / ratio));
         const ImVec2 lo(center.x - w / 2, center.y - h / 2), hi(center.x + w / 2, center.y + h / 2);
         if (v.maskMode == 1) dl->AddRect(lo, hi, color);
@@ -478,12 +626,160 @@ void drawViewerGuides(ImDrawList* dl, const ViewerState& v, const ViewXf& xf) {
 
 }  // namespace
 
+// Qualifier / CurveKeyer: their ranges from a box dragged over the colour to key, read from the
+// node's input (#166). add (Shift): widen the ranges already set to take these in too.
+static void keyerSample(App& app, const std::string& name, const Box& box, bool add) {
+    Node* n = app.node(name);
+    if (!n || box.empty()) return;
+    ImagePtr im = app.pickImage(name, 0, box, app.frame);
+    if (!im) return;
+    const int ci[3] = {im->ch("R"), im->ch("G"), im->ch("B")};
+    std::vector<float> sats, lums;
+    double hx = 0, hy = 0, hw = 0;
+    std::vector<float> hues;
+    for (int y = box.y1; y < box.y2; ++y)
+        for (int x = box.x1; x < box.x2; ++x) {
+            if (!im->bounds.contains(x, y)) continue;
+            float c[3];
+            for (int k = 0; k < 3; ++k) c[k] = ci[k] >= 0 ? im->at(x, y, ci[k]) : 0.0f;
+            const float mx = std::max({c[0], c[1], c[2]}), mn = std::min({c[0], c[1], c[2]}), d = mx - mn;
+            const float l = 0.2126f * c[0] + 0.7152f * c[1] + 0.0722f * c[2];
+            const float s = mx > 1e-6f ? std::clamp(d / mx, 0.0f, 1.0f) : 0.0f;
+            sats.push_back(s);
+            lums.push_back(l);
+            if (d > 1e-6f && s > 0.02f) {  // (greys have no hue)
+                float h = mx == c[0] ? (c[1] - c[2]) / d : mx == c[1] ? 2 + (c[2] - c[0]) / d : 4 + (c[0] - c[1]) / d;
+                h *= 60;
+                if (h < 0) h += 360;
+                hues.push_back(h);
+                hx += s * std::cos(h * 3.14159265358979 / 180);
+                hy += s * std::sin(h * 3.14159265358979 / 180);
+                hw += s;
+            }
+        }
+    if (sats.empty()) return;
+    // the middle 96% of each, so a stray pixel at the box's edge doesn't open the range right up
+    auto pct = [](std::vector<float> v, double p) {
+        std::sort(v.begin(), v.end());
+        return v[(size_t)std::clamp(p * (v.size() - 1), 0.0, (double)(v.size() - 1))];
+    };
+    float sLo = pct(sats, 0.02), sHi = pct(sats, 0.98), lLo = pct(lums, 0.02), lHi = pct(lums, 0.98);
+    const bool hasHue = hw > 0 && hues.size() * 4 >= sats.size();
+    double hc = 0, hWidth = 360;
+    if (hasHue) {
+        hc = std::atan2(hy, hx) * 180 / 3.14159265358979;
+        if (hc < 0) hc += 360;
+        std::vector<float> dev;
+        for (float h : hues) {
+            double dd = std::fabs(h - hc);
+            dev.push_back((float)std::min(dd, 360 - dd));
+        }
+        hWidth = std::clamp(2.0 * pct(dev, 0.96), 8.0, 360.0);
+    }
+    const double fr = app.frame;
+    if (n->type == "Qualifier") {
+        if (add) {  // widen what's there
+            auto sr = n->params.vec<2>("sat_range", fr, {0.2, 1});
+            auto lr = n->params.vec<2>("luma_range", fr, {0, 1});
+            sLo = std::min(sLo, (float)sr[0]);
+            sHi = std::max(sHi, (float)sr[1]);
+            lLo = std::min(lLo, (float)lr[0]);
+            lHi = std::max(lHi, (float)lr[1]);
+            if (hasHue) {
+                const double oc = n->params.num("hue_center", fr, 120), ow = n->params.num("hue_width", fr, 60);
+                // the arc covering both windows (the shorter way round)
+                const double a0 = oc - ow / 2, a1 = oc + ow / 2, shift = std::remainder(hc - oc, 360.0);
+                const double b0 = oc + shift - hWidth / 2, b1 = oc + shift + hWidth / 2;
+                const double lo = std::min(a0, b0), hi = std::max(a1, b1);
+                hWidth = std::min(360.0, hi - lo);
+                hc = std::fmod((lo + hi) / 2 + 720, 360.0);
+            }
+        }
+        const float sSoft = std::max(0.02f, (sHi - sLo) * 0.25f), lSoft = std::max(0.02f, (lHi - lLo) * 0.25f);
+        const double hSoft = std::clamp(hWidth * 0.5, 6.0, 60.0);
+        app.checkpoint();
+        app.edit([name, hasHue, hc, hWidth, hSoft, sLo, sHi, lLo, lHi, sSoft, lSoft](Comp& c) {
+            Node* m = c.find(name);
+            if (!m) return;
+            auto& d = m->params.data;
+            d["use_hue"] = hasHue;
+            if (hasHue) {
+                d["hue_center"] = std::round(hc * 10) / 10;
+                d["hue_width"] = std::round(hWidth * 10) / 10;
+                d["hue_soft"] = std::round(hSoft * 10) / 10;
+            }
+            d["use_sat"] = true;
+            d["sat_range"] = json::array({sLo, sHi});
+            d["sat_soft"] = sSoft;
+            d["use_luma"] = true;
+            d["luma_range"] = json::array({lLo, lHi});
+            d["luma_soft"] = lSoft;
+            m->paramsChanged();
+        });
+    } else {  // CurveKeyer: curves that are 1 over the sampled ranges, falling to 0 past a soft edge
+        auto ramp = [](double lo, double hi, double soft, double xmax) {
+            json pts = json::array();
+            std::vector<std::pair<double, double>> p;
+            if (lo - soft > 0) p.push_back({0, 0});
+            p.push_back({std::max(0.0, lo - soft), lo - soft > 0 ? 0 : 1});
+            p.push_back({std::max(0.0, lo), 1});
+            p.push_back({std::min(xmax, hi), 1});
+            p.push_back({std::min(xmax, hi + soft), hi + soft < xmax ? 0 : 1});
+            if (hi + soft < xmax) p.push_back({xmax, 0});
+            double last = -1;
+            for (auto& [x, y] : p)
+                if (x > last + 1e-4) {
+                    pts.push_back(json::array({std::round(x * 1000) / 1000, y}));
+                    last = x;
+                }
+            return pts;
+        };
+        json hue;
+        if (hasHue) {  // in sextants (red 0 ... magenta 5); a window across red is cut at 0 / 6
+            const double c6 = hc / 60, w6 = hWidth / 120, s6 = std::clamp(hWidth / 120, 0.1, 1.0);
+            auto member = [&](double x) {
+                double dd = std::fabs(x - c6);
+                dd = std::min(dd, 6 - dd);
+                return dd <= w6 ? 1.0 : dd >= w6 + s6 ? 0.0 : 1 - (dd - w6) / s6;
+            };
+            std::vector<double> xs = {0, 6};
+            for (double x : {c6 - w6 - s6, c6 - w6, c6 + w6, c6 + w6 + s6}) xs.push_back(std::fmod(x + 12, 6.0));
+            std::sort(xs.begin(), xs.end());
+            hue = json::array();
+            double last = -1;
+            for (double x : xs)
+                if (x > last + 1e-4) {
+                    hue.push_back(json::array({std::round(x * 1000) / 1000, member(x)}));
+                    last = x;
+                }
+        }
+        const json sat = ramp(sLo, sHi, std::max(0.03f, (sHi - sLo) * 0.25f), 1);
+        const json luma = ramp(lLo, std::min(1.0f, lHi), std::max(0.03f, (lHi - lLo) * 0.25f), 1);
+        app.checkpoint();
+        app.edit([name, hue, sat, luma](Comp& c) {
+            Node* m = c.find(name);
+            if (!m) return;
+            auto& d = m->params.data;
+            if (!hue.is_null()) d["hue_key"] = json{{"hue", hue}};
+            d["range_key"] = json{{"sat", sat}, {"luma", luma}};
+            m->paramsChanged();
+        });
+    }
+    char msg[200];
+    std::snprintf(msg, sizeof msg, "%s: hue %s, saturation %.2f-%.2f, luma %.2f-%.2f", name.c_str(),
+                  hasHue ? (std::to_string((int)std::lround(hc)) + " +/- " + std::to_string((int)std::lround(hWidth / 2))).c_str() : "any",
+                  sLo, sHi, lLo, lHi);
+    app.message(msg);
+}
+
 // Cryptomatte / focus picking: one click in the viewer, read from the node's input.
 static void pickSpecial(App& app, PickerState& pk, int x, int y) {
     Node* n = app.node(pk.node);
     if (!n) return;
     std::string name = pk.node;
-    ImagePtr im = app.pickImage(name, 0, Box(x, y, x + 1, y + 1), app.frame);
+    // a Cryptomatte with its ids on the second input reads them from there
+    const int pin = n->type == "Cryptomatte" && n->input(1) ? 1 : 0;
+    ImagePtr im = app.pickImage(name, pin, Box(x, y, x + 1, y + 1), app.frame);
     if (!im || !im->bounds.contains(x, y)) return;
     const float* px = im->px(x, y);
     if (pk.mode == "focus") {
@@ -830,7 +1126,7 @@ static bool drawViewerPanel(App& app, UiState& ui, ViewerState& v, Node* vn, boo
         ImGui::SetNextWindowClass(&windowClass);
     }
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0, 0));
-    ImGui::Begin(((vn?vn->name:std::string("Viewer1"))+"###"+winName).c_str(), &open, ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
+    ImGui::Begin(((vn?vn->name:std::string("Viewer1"))+"###"+winName).c_str(), &open, ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse | (ui.cinema && active ? ImGuiWindowFlags_NoTitleBar : 0));
     ImGui::PopStyleVar();
     if (!open) {
         if(vn && app.preferences.value("viewer_delete_on_close",false)){const std::string name=vn->name;app.checkpoint();app.edit([name](Comp& c){if(auto* node=c.find(name))c.removeNode(node);});}
@@ -936,6 +1232,9 @@ static bool drawViewerPanel(App& app, UiState& ui, ViewerState& v, Node* vn, boo
         return true;
     }
 
+    // Cinema mode (#145): the image alone on the whole window, no toolbars or info bar
+    const bool cinema = ui.cinema && active;
+    if (!cinema) {
     drawReferenceToolbar(app, ui, v, vn, aPipe, bPipe, active);
     if(v.openSettings){ImGui::OpenPopup("viewer_tools");v.openSettings=false;}
     if(ImGui::BeginPopup("viewer_tools")) {
@@ -963,79 +1262,7 @@ static bool drawViewerPanel(App& app, UiState& ui, ViewerState& v, Node* vn, boo
     ImGui::PushStyleColor(ImGuiCol_FrameBg, ImGui::ColorConvertU32ToFloat4(theme().segment));
     ImGui::PushStyleColor(ImGuiCol_Button, ImGui::ColorConvertU32ToFloat4(theme().segment));
 
-    segBegin();  // what's viewed
-    ImGui::AlignTextToFramePadding();
-    ImGui::PushFont(theme().medium, 0.0f);
-    if (active) ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(themeAccent()), " %s", vname.empty() ? "Viewer" : vname.c_str());
-    else ImGui::TextDisabled(" %s", vname.empty() ? "Viewer" : vname.c_str());
-    ImGui::PopFont();
-    if (ImGui::IsItemHovered()) ImGui::SetTooltip(active ? "The active viewer (number keys route here)" : "Click in this viewer to make it active");
-    ImGui::SameLine(0, 8);
-    pipeCombos(app, vn, aPipe, bPipe, v);
-    segEnd();
-
-    nextSeg(336);
-    segBegin();  // channels
-    ImGui::SetNextItemWidth(76);
-    if (ImGui::BeginCombo("##layer", v.layer.c_str())) {
-        for (auto& l : v.layers)
-            if (ImGui::Selectable(l.c_str(), l == v.layer)) {
-                v.layer = l;
-                v.dirtyTexture = true;
-            }
-        ImGui::EndCombo();
-    }
-    if (ImGui::IsItemHovered()) ImGui::SetTooltip("layer");
-    ImGui::SameLine(0, 4);
-    ImGui::SetNextItemWidth(106);
-    const std::string alphaLabel = v.alphaChannel.empty() ? v.layer + ".alpha" : v.alphaChannel;
-    if (ImGui::BeginCombo("##alpha_channel", alphaLabel.c_str(), ImGuiComboFlags_HeightLarge)) {
-        if (ImGui::Selectable("Layer alpha", v.alphaChannel.empty())) {
-            v.alphaChannel.clear();
-            v.dirtyTexture = true;
-        }
-        if (v.res.image)
-            for (const auto& channel : v.res.image->channels)
-                if (ImGui::Selectable(channel.c_str(), channel == v.alphaChannel)) {
-                    v.alphaChannel = channel;
-                    v.dirtyTexture = true;
-                }
-        ImGui::EndCombo();
-    }
-    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Alpha display source");
-    {  // a segmented switch: RGB(A) R G B A Y
-        static const char* shortNames[] = {"RGB", "R", "G", "B", "A", "Y"};
-        static const ImU32 tints[] = {0, IM_COL32(255, 92, 92, 255), IM_COL32(110, 220, 110, 255), IM_COL32(100, 150, 255, 255),
-                                      IM_COL32(230, 230, 230, 255), IM_COL32(200, 200, 200, 255)};
-        ImGui::SameLine(0, 4);
-        ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(1, 0));
-        for (int i = 0; i < 6; ++i) {
-            if (i) ImGui::SameLine();
-            const bool on = v.channel == i;
-            ImGui::PushID(i);
-            ImGui::PushStyleColor(ImGuiCol_Button, ImGui::ColorConvertU32ToFloat4(on ? theme().segmentOn : theme().segment));
-            ImGui::PushStyleColor(ImGuiCol_Text, ImGui::ColorConvertU32ToFloat4(on ? (i ? tints[i] : theme().value) : theme().muted));
-            const float bw = ImGui::CalcTextSize(shortNames[i]).x + 12;
-            if (ImGui::Button(shortNames[i], ImVec2(std::max(bw, 22.0f), 0))) {
-                v.channel = on && i ? 0 : i;  // clicking the shown channel again goes back to colour
-                v.dirtyTexture = true;
-            }
-            if (on) {
-                const ImVec2 mn = ImGui::GetItemRectMin(), mx = ImGui::GetItemRectMax();
-                tdl->AddLine(ImVec2(mn.x + 4, mx.y - 1), ImVec2(mx.x - 4, mx.y - 1), i ? tints[i] : themeAccent(), 2);
-            }
-            ImGui::PopStyleColor(2);
-            if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", kChannelNames[i]);
-            ImGui::PopID();
-        }
-        ImGui::PopStyleVar();
-    }
-    if (vn) {
-        ImGui::SameLine(0, 4);
-        viewerInputProcess(app, vn);
-    }
-    segEnd();
-
+    const bool rows = look().viewerRows;  // Preferences > Colours: the two-row toolbar
     // Double-click resets (#76). ImGui turns a double-click on a drag field into text entry, so
     // on that frame the field is drawn without it (Ctrl+click still types a value).
     auto resettingDrag = [](const char* id, float* val, float speed, float lo, float hi, const char* fmt, float def) {
@@ -1049,118 +1276,318 @@ static bool drawViewerPanel(App& app, UiState& ui, ViewerState& v, Node* vn, boo
             ImGui::ClearActiveID();
         }
     };
-    auto displayControl = [&](const char* label, float& value, float speed, float lo, float hi, const char* format,
-                              float def, ImGuiSliderFlags sliderFlags) {
-        constexpr float fieldWidth = 52, sliderWidth = 90;
-        const float labelWidth = ImGui::CalcTextSize(label).x + ImGui::GetStyle().FramePadding.x * 2;
-        const bool exposure = def == 0.0f;
-        nextSeg(labelWidth + fieldWidth + sliderWidth + (exposure ? 42 : 8));
-        segBegin();
-        ImGui::PushID(label);
-        if (exposure) {
-            if (ImGui::ArrowButton("##less", ImGuiDir_Left)) value = std::max(lo, value - 1);
-            ImGui::SameLine(0, 2);
-        }
-        if (ImGui::Button(label)) value = def;
-        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Reset %s to %g", label, def);
-        if (exposure) {
-            ImGui::SameLine(0, 2);
-            if (ImGui::ArrowButton("##more", ImGuiDir_Right)) value = std::min(hi, value + 1);
-        }
-        ImGui::SameLine(0, 4);
-        ImGui::SetNextItemWidth(fieldWidth);
-        resettingDrag("##value", &value, speed, lo, hi, format, def);
-        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Double-click to reset or Ctrl+click to enter a value");
-        ImGui::SameLine(0, 4);
-        ImGui::SetNextItemWidth(sliderWidth);
-        ImGui::SliderFloat("##slider", &value, lo, hi, "", sliderFlags | ImGuiSliderFlags_NoInput | ImGuiSliderFlags_NoRoundToFormat);
-        if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s: %g", label, value);
-        ImGui::PopID();
+    auto viewedSeg = [&] {
+        segBegin();  // what's viewed
+        ImGui::AlignTextToFramePadding();
+        ImGui::PushFont(theme().medium, 0.0f);
+        if (active) ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(themeAccent()), " %s", vname.empty() ? "Viewer" : vname.c_str());
+        else ImGui::TextDisabled(" %s", vname.empty() ? "Viewer" : vname.c_str());
+        ImGui::PopFont();
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip(active ? "The active viewer (number keys route here)" : "Click in this viewer to make it active");
+        ImGui::SameLine(0, 8);
+        pipeCombos(app, vn, aPipe, bPipe, v);
         segEnd();
     };
-    displayControl("f/stop", v.fstop, 0.05f, -10.0f, 10.0f, "%+.1f", 0.0f, 0);
-    displayControl("gamma", v.gamma, 0.01f, 0.2f, 4.0f, "%.2f", 1.0f, ImGuiSliderFlags_Logarithmic);
-
-    nextSeg(130);
-    segBegin();
-    viewerProcessCombo(app);
-    segEnd();
-
-    nextSeg(215);
-    segBegin();  // the view
-    if (ImGui::Button("Fit")) v.fitPending = true;
-    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Fit the image to the viewer (F)");
-    ImGui::SameLine(0, 2);
-    ImGui::SetNextItemWidth(84);
-    viewerZoomCombo(v);
-    ImGui::SameLine(0, 2);
-    ImGui::SetNextItemWidth(62);
-    viewerResolutionCombo(v, "##resolution");
-    ImGui::SameLine(0, 2);
-    if (ImGui::Button("3D") && active) {
-        ui.v3d.on = true;
-        ui.v3d.force2D = false;
-    }
-    if (ImGui::IsItemHovered()) ImGui::SetTooltip("3D view (Tab)");
-    segEnd();
-    nextSeg(242);
-    segBegin();
-    if (active) {
-        if (ImGui::Button("Refresh")) app.requestView(true);
-        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Update the Viewer once (U)");
-        ImGui::SameLine(0, 3);
-        const bool paused = app.viewPaused;
-        if (ImGui::Button(paused ? "Resume" : "Pause")) {
-            app.viewPaused = !paused;
-            if (paused) app.requestView();
+    auto channelsSeg = [&] {
+        segBegin();  // channels
+        ImGui::SetNextItemWidth(76);
+        if (ImGui::BeginCombo("##layer", v.layer.c_str())) {
+            for (auto& l : v.layers)
+                if (ImGui::Selectable(l.c_str(), l == v.layer)) {
+                    v.layer = l;
+                    v.dirtyTexture = true;
+                }
+            ImGui::EndCombo();
         }
-        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Pause Viewer updates (P)");
-        ImGui::SameLine(0, 3);
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("layer");
+        {  // a segmented switch: RGB(A) R G B A Y
+            static const char* shortNames[] = {"RGB", "R", "G", "B", "A", "Y"};
+            static const ImU32 tints[] = {0, IM_COL32(255, 92, 92, 255), IM_COL32(110, 220, 110, 255), IM_COL32(100, 150, 255, 255),
+                                          IM_COL32(230, 230, 230, 255), IM_COL32(200, 200, 200, 255)};
+            ImGui::SameLine(0, 4);
+            ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(1, 0));
+            for (int i = 0; i < 6; ++i) {
+                if (i) ImGui::SameLine();
+                const bool on = v.channel == i;
+                ImGui::PushID(i);
+                ImGui::PushStyleColor(ImGuiCol_Button, ImGui::ColorConvertU32ToFloat4(on ? theme().segmentOn : theme().segment));
+                ImGui::PushStyleColor(ImGuiCol_Text, ImGui::ColorConvertU32ToFloat4(on ? (i ? tints[i] : theme().value) : theme().muted));
+                const float bw = ImGui::CalcTextSize(shortNames[i]).x + 12;
+                if (ImGui::Button(shortNames[i], ImVec2(std::max(bw, 22.0f), 0))) {
+                    v.channel = on && i ? 0 : i;  // clicking the shown channel again goes back to colour
+                    v.dirtyTexture = true;
+                }
+                if (on) {
+                    const ImVec2 mn = ImGui::GetItemRectMin(), mx = ImGui::GetItemRectMax();
+                    tdl->AddLine(ImVec2(mn.x + 4, mx.y - 1), ImVec2(mx.x - 4, mx.y - 1), i ? tints[i] : themeAccent(), 2);
+                }
+                ImGui::PopStyleColor(2);
+                if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", kChannelNames[i]);
+                ImGui::PopID();
+            }
+            ImGui::PopStyleVar();
+        }
+        segEnd();
+    };
+    auto displaySeg = [&] {
+        segBegin();  // display: exposure, gamma, the viewer transform (rows: the transform; the rest on row 2)
+        if (!rows) {
+            ImGui::AlignTextToFramePadding();
+            ImGui::TextDisabled(" f/stop");
+            ImGui::SameLine(0, 4);
+            ImGui::SetNextItemWidth(52);
+            resettingDrag("##fstop", &v.fstop, 0.05f, -10.0f, 10.0f, v.fstop == 0 ? "0" : "%+.1f", 0.0f);
+            if (ImGui::IsItemHovered()) ImGui::SetTooltip("Exposure in stops (double-click: 0, Ctrl+click: type a value)");
+            ImGui::SameLine(0, 8);
+            ImGui::TextDisabled("gamma");
+            ImGui::SameLine(0, 4);
+            ImGui::SetNextItemWidth(52);
+            resettingDrag("##gamma", &v.gamma, 0.01f, 0.2f, 4.0f, "%.2f", 1.0f);
+            if (ImGui::IsItemHovered()) ImGui::SetTooltip("Gamma (double-click: 1, Ctrl+click: type a value)");
+            ImGui::SameLine(0, 6);
+        }
+        viewerProcessCombo(app);
+        segEnd();
+    };
+    if (!rows) {  // what's viewed | channels | display
+        viewedSeg();
+        nextSeg(290);
+        channelsSeg();
+        nextSeg(340);
+        displaySeg();
+    } else {  // channels and display first (#174), then what's viewed
+        channelsSeg();
+        nextSeg(200);
+        displaySeg();
+        nextSeg(290);
+        viewedSeg();
     }
-    const bool roiOn = v.roiEnabled || v.roiDraw;
-    ImGui::PushStyleColor(ImGuiCol_Button, ImGui::ColorConvertU32ToFloat4(roiOn ? theme().segmentOn : theme().segment));
-    if (ImGui::Button("ROI")) {
-        v.roiEnabled = !roiOn && !v.roi.empty();
-        v.roiDraw = !roiOn && v.roi.empty();
-        v.roiDragging = false;
-    }
-    ImGui::PopStyleColor();
-    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Render only a region of interest. Right-click or Alt+W to draw a new region.");
-    if (ImGui::IsItemClicked(ImGuiMouseButton_Right)) {
-        v.roiDraw = true;
-        v.roiDragging = false;
-    }
-    ImGui::SameLine(0, 3);
-    if (ImGui::Button(v.sampleArmed ? "Picking" : "Pick")) v.sampleArmed = !v.sampleArmed;
-    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Sample a pixel or drag to sample an area. Ctrl+right-click clears the sample.");
-    ImGui::SameLine(0, 3);
-    if (ImGui::Button("...##view_options")) ImGui::OpenPopup("viewer_display_options");
-    if (ImGui::BeginPopup("viewer_display_options")) {
-        viewerDisplayOptions(v);
-        ImGui::Combo("Pixel readout", &v.sampleDisplay, "HSVL\0" "8-bit\0" "8-bit hex\0");
-        ImGui::EndPopup();
-    }
-    segEnd();
-    ImGui::PopStyleColor(2);
 
-    nextSeg(120);
-    ImGui::AlignTextToFramePadding();
-    if (v.res.image)
-        ImGui::TextDisabled("Render 1:%d", (int)std::lround(1.0 / v.res.scale));
-    if (app.comp->project.proxyMode) {
-        if (v.res.image) ImGui::SameLine();
-        ImGui::TextColored(ImVec4(0.6f, 0.8f, 1.0f, 1), "PROXY");
-    }
-    if (active && app.viewPaused) {
-        if (v.res.image || app.comp->project.proxyMode) ImGui::SameLine();
-        ImGui::TextColored(ImVec4(1, 0.4f, 0.4f, 1), "PAUSED (U to update)");
-    }
-    if (active && app.rendering()) {
-        if (v.res.image || app.comp->project.proxyMode || app.viewPaused) ImGui::SameLine(0, 12);
-        ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(themeAccent()), "rendering...");
-    } else if (v.res.image) {
-        ImGui::SameLine(0, 12);
-        ImGui::TextDisabled("%.0f ms", active ? app.lastRenderMs() : v.res.ms);
+    // the view's buttons, as pieces: one segment (classic) or split over the two rows
+    // a toggle button in the segment's style
+    auto toggle = [&](const char* label, bool on) {
+        ImGui::PushStyleColor(ImGuiCol_Button, ImGui::ColorConvertU32ToFloat4(on ? theme().segmentOn : theme().segment));
+        ImGui::PushStyleColor(ImGuiCol_Text, ImGui::ColorConvertU32ToFloat4(on ? themeAccent() : theme().muted));
+        const bool hit = ImGui::Button(label);
+        ImGui::PopStyleColor(2);
+        return hit;
+    };
+    auto fitButtons = [&] {
+        if (ImGui::Button("Fit")) v.fitPending = true;
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Fit the image to the viewer (F)");
+        ImGui::SameLine(0, 2);
+        if (ImGui::Button("1:1")) v.zoom = 1.0f;
+        ImGui::SameLine(0, 2);
+        if (ImGui::Button("3D") && active) {
+            ui.v3d.on = true;
+            ui.v3d.force2D = false;
+        }
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("3D view (Tab)");
+    };
+    auto fullResButton = [&] {
+        {
+            const bool fr = v.fullRes;
+            ImGui::PushStyleColor(ImGuiCol_Button, ImGui::ColorConvertU32ToFloat4(fr ? theme().segmentOn : theme().segment));
+            ImGui::PushStyleColor(ImGuiCol_Text, ImGui::ColorConvertU32ToFloat4(fr ? themeAccent() : theme().muted));
+            if (ImGui::Button("full res")) v.fullRes = !v.fullRes;
+            ImGui::PopStyleColor(2);
+        }
+        if (ImGui::IsItemHovered())
+            ImGui::SetTooltip("Off: when zoomed out, render at a lower resolution that still fills the screen (faster).\n"
+                              "On: always render every pixel.");
+    };
+    auto autoProxyButton = [&] {
+        if (toggle("auto proxy", app.autoProxy)) {
+            app.autoProxy = !app.autoProxy;
+            app.saveSettings();
+            app.requestView();
+        }
+        if (ImGui::IsItemHovered())
+            ImGui::SetTooltip("On: a slow render shows a quick low-resolution pass first, and dragging a handle or\n"
+                              "painting renders at a lower resolution until you let go.\n"
+                              "Off: always the finished image (lining up pixels at high zoom).");
+    };
+    auto proxyCombo = [&] {
+        {  // proxy mode and scale (also Ctrl+P and the Project panel)
+            const auto& pr = app.comp->project;
+            static const double scales[] = {0.5, 0.25, 0.125};
+            static const char* names[] = {"1/2", "1/4", "1/8"};
+            std::string cur = "proxy off";
+            for (int i = 0; i < 3; ++i)
+                if (pr.proxyMode && std::fabs(pr.proxyScale - scales[i]) < 1e-6) cur = std::string("proxy ") + names[i];
+            ImGui::SetNextItemWidth(ImGui::CalcTextSize("proxy off").x + ImGui::GetFrameHeight() + 8);
+            if (ImGui::BeginCombo("##proxy", cur.c_str())) {
+                if (ImGui::Selectable("off", !pr.proxyMode)) app.edit([](Comp& c) { c.project.proxyMode = false; });
+                for (int i = 0; i < 3; ++i)
+                    if (ImGui::Selectable(names[i], pr.proxyMode && std::fabs(pr.proxyScale - scales[i]) < 1e-6)) {
+                        const double sc = scales[i];
+                        app.edit([sc](Comp& c) {
+                            c.project.proxyMode = true;
+                            c.project.proxyScale = sc;
+                        });
+                    }
+                ImGui::EndCombo();
+            }
+            if (ImGui::IsItemHovered()) ImGui::SetTooltip("Proxy: the viewer renders at this scale (Ctrl+P toggles). Write nodes render full size.");
+        }
+    };
+    auto roiButton = [&] {
+        if (toggle("ROI", v.roiEnabled)) {
+            if (ImGui::GetIO().KeyShift || (!v.roiEnabled && v.roi.empty())) {  // draw one
+                v.roiEnabled = true;
+                ui.picker = PickerState();
+                ui.picker.active = true;
+                ui.picker.mode = "roi";
+            } else {
+                v.roiEnabled = !v.roiEnabled;
+            }
+            v.reqRegion = Box();  // ask again
+        }
+        if (ImGui::IsItemHovered())
+            ImGui::SetTooltip("Region of interest: render only inside a box.\nClick: on / off (the first time, drag the box in the viewer).\n"
+                              "Shift+click: draw a new box.");
+    };
+    auto parButton = [&] {
+        {
+            const double fp = v.res.format.pixelAspect;
+            char pl[32];
+            std::snprintf(pl, sizeof pl, std::fabs(fp - 1) > 1e-3 ? "PAR %.3g##par" : "PAR##par", fp);
+            if (toggle(pl, v.correctPixelAspect)) {
+                v.correctPixelAspect = !v.correctPixelAspect;
+                v.fitPending = true;
+            }
+            if (ImGui::IsItemHovered())
+                ImGui::SetTooltip("Pixel aspect: show the image with its pixel aspect ratio (the footage's, else the project's),\n"
+                                  "so anamorphic footage is unsqueezed for paint and roto without reformatting it.\n"
+                                  "Off: one image pixel is one square screen pixel.");
+        }
+    };
+    auto scopeButtons = [&] {
+        if (toggle("Scopes", ui.showScopes)) ui.showScopes = !ui.showScopes;
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Scopes: waveform, RGB parade, vectorscope and histogram of the viewed image.");
+        ImGui::SameLine(0, 2);
+        if (toggle("Analyze", ui.showAnalyzer)) ui.showAnalyzer = !ui.showAnalyzer;
+        if (ImGui::IsItemHovered())
+            ImGui::SetTooltip("Pixel analyzer: min, max, mean and spread of a region.\nShift+Ctrl+drag in the viewer sets the region.");
+    };
+    auto followCombo = [&] {
+        {  // follow a Tracker: stabilised viewing (the picture still renders as it is)
+            ImGui::SetNextItemWidth(v.follow.empty() ? 70 : 120);
+            const std::string cur = v.follow.empty() ? "follow" : "follow " + v.follow;
+            if (ImGui::BeginCombo("##follow", cur.c_str(), ImGuiComboFlags_HeightLarge)) {
+                if (ImGui::Selectable("off", v.follow.empty())) v.follow.clear();
+                for (auto& up : app.comp->nodes)
+                    if (up->type == "Tracker" && ImGui::Selectable(up->name.c_str(), v.follow == up->name)) {
+                        v.follow = up->name;
+                        const track::H9 M = track::trackerMatrix(up->params.data, app.frame).inverse();
+                        M.apply(v.pan.x, v.pan.y, v.followRef[0], v.followRef[1]);
+                    }
+                ImGui::EndCombo();
+            }
+            if (ImGui::IsItemHovered())
+                ImGui::SetTooltip("Follow a Tracker: the view moves with the track, so the tracked area holds still while you paint");
+        }
+    };
+    auto pauseButton = [&] {
+        if (toggle(app.viewPaused ? "paused" : "pause", app.viewPaused)) {
+            app.viewPaused = !app.viewPaused;
+            if (!app.viewPaused) app.requestView();
+        }
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Pause viewer updates (P). While paused, U renders the current frame once.");
+    };
+    auto zoomAndStatus = [&] {
+        {  // zoom: the level, and a menu of exact ones
+            char zl[32];
+            std::snprintf(zl, sizeof zl, "%d%%", (int)std::lround(v.zoom * 100));
+            ImGui::PushStyleColor(ImGuiCol_FrameBg, ImVec4(0, 0, 0, 0));
+            ImGui::SetNextItemWidth(ImGui::CalcTextSize("0000%").x + ImGui::GetFrameHeight() + 6);
+            if (ImGui::BeginCombo("##zoom", zl)) {
+                static const int levels[] = {800, 400, 300, 200, 100, 75, 50, 33, 25, 10};
+                for (int z : levels) {
+                    char b[16];
+                    std::snprintf(b, sizeof b, "%d%%", z);
+                    if (ImGui::Selectable(b, std::lround(v.zoom * 100) == z)) v.zoom = z / 100.0f;  // about the centre
+                }
+                ImGui::Separator();
+                if (ImGui::Selectable("Fit  (F)")) v.fitPending = true;
+                ImGui::EndCombo();
+            }
+            ImGui::PopStyleColor();
+            if (ImGui::IsItemHovered()) ImGui::SetTooltip("Zoom (wheel; 1:1 shows every pixel)");
+        }
+        if (v.res.image && v.res.scale < 1.0) {
+            ImGui::SameLine();
+            ImGui::TextDisabled("shown at 1/%d", (int)std::lround(1.0 / v.res.scale));
+        }
+        if (app.comp->project.proxyMode) {
+            ImGui::SameLine();
+            ImGui::TextColored(ImVec4(0.6f, 0.8f, 1.0f, 1), "PROXY");
+        }
+        if (active && app.viewPaused) {
+            ImGui::SameLine();
+            ImGui::TextColored(ImVec4(1, 0.4f, 0.4f, 1), "PAUSED (U to update)");
+        }
+        if (active && app.rendering()) {
+            ImGui::SameLine(0, 12);
+            ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(themeAccent()), "rendering...");
+        } else if (v.res.image) {
+            ImGui::SameLine(0, 12);
+            ImGui::TextDisabled("%.0f ms", active ? app.lastRenderMs() : v.res.ms);
+        }
+    };
+    auto buttonRow = [&](std::initializer_list<std::function<void()>> parts) {
+        bool first = true;
+        for (auto& part : parts) {
+            if (!first) ImGui::SameLine(0, 2);
+            first = false;
+            part();
+        }
+    };
+    // right-aligned on the current row, using the width it had last frame (w)
+    auto toRight = [&](float w) {  // (no room: the next row, from the left)
+        const float right = ImGui::GetWindowContentRegionMax().x;
+        if (ImGui::GetItemRectMax().x + gap + w < ImGui::GetWindowPos().x + right) {
+            ImGui::SameLine(0, gap);
+            ImGui::SetCursorPosX(std::max(ImGui::GetCursorPosX(), right - w - 4));  // (4: the segment's edge)
+        } else
+            ImGui::SetCursorPos(ImVec2(8, ImGui::GetCursorPosY() + 6));
+    };
+    if (!rows) {
+        nextSeg(390);
+        segBegin();  // the view
+        buttonRow({fitButtons, fullResButton, autoProxyButton, proxyCombo, roiButton, parButton, scopeButtons, followCombo, pauseButton});
+        segEnd();
+        ImGui::PopStyleColor(2);
+
+        nextSeg(120);
+        zoomAndStatus();
+    } else {
+        // row 1, on the right: resolution, proxy, ROI and pause
+        toRight(v.rowRightW[0]);
+        ImGui::BeginGroup();
+        segBegin();
+        buttonRow({fullResButton, autoProxyButton, proxyCombo, roiButton, pauseButton});
+        segEnd();
+        ImGui::EndGroup();
+        v.rowRightW[0] = ImGui::GetItemRectSize().x;
+        // row 2: gain / gamma / saturation across; the view's other buttons, the zoom and the render
+        // time on the right
+        ImGui::SetCursorPos(ImVec2(8, ImGui::GetCursorPosY() + 6));
+        const float right = ImGui::GetWindowContentRegionMax().x;
+        const float slidersW = std::max(330.0f, right - 8 - gap - 6 - v.rowRightW[1]);
+        segBegin();
+        displaySliders(v, slidersW, resettingDrag);
+        segEnd();
+        toRight(v.rowRightW[1]);
+        ImGui::BeginGroup();
+        segBegin();
+        buttonRow({fitButtons, parButton, scopeButtons, followCombo});
+        segEnd();
+        ImGui::PopStyleColor(2);
+        ImGui::SameLine(0, gap);
+        zoomAndStatus();
+        ImGui::EndGroup();
+        v.rowRightW[1] = ImGui::GetItemRectSize().x;
     }
     ImGui::Dummy(ImVec2(0, 2));
         ImGui::EndPopup();
@@ -1179,13 +1606,15 @@ static bool drawViewerPanel(App& app, UiState& ui, ViewerState& v, Node* vn, boo
         ImGui::SetCursorPosX(8);
         drawMarkupToolbar(app, ui);
     }
+    }  // (not cinema)
 
     // ---- image area
     const bool wrapPixelInfo = ImGui::GetContentRegionAvail().x < ImGui::GetFontSize() * 56;
-    const float infoH = ImGui::GetFrameHeight() + 4 + (wrapPixelInfo ? ImGui::GetTextLineHeightWithSpacing() : 0);
+    const float infoH = cinema ? -4.f : ImGui::GetFrameHeight() + 4 + (wrapPixelInfo ? ImGui::GetTextLineHeightWithSpacing() : 0);
     ImVec2 p0 = ImGui::GetCursorScreenPos();
-    p0.y += 4;
-    ImVec2 avail = ImGui::GetContentRegionAvail();
+    if (cinema) p0 = ImGui::GetWindowPos();
+    else p0.y += 4;
+    ImVec2 avail = cinema ? ImGui::GetWindowSize() : ImGui::GetContentRegionAvail();
     ImVec2 size(avail.x, std::max(50.0f, avail.y - infoH - 4));
     v.viewSize = size;
     ImGui::SetCursorScreenPos(p0);
@@ -1193,13 +1622,13 @@ static bool drawViewerPanel(App& app, UiState& ui, ViewerState& v, Node* vn, boo
     v.hovered = ImGui::IsItemHovered();
     ImDrawList* dl = ImGui::GetWindowDrawList();
     ImVec2 p1(p0.x + size.x, p0.y + size.y);
-    dl->AddRectFilled(p0, p1, theme().viewerBg);
+    dl->AddRectFilled(p0, p1, cinema ? IM_COL32(0, 0, 0, 255) : theme().viewerBg);
     dl->PushClipRect(p0, p1, true);
 
     if (v.checkOnScreen && !v.fitPending && v.res.format.width > 0) {
         v.checkOnScreen = false;
         // the part of the image plane on screen, against the new image's format and bounding box
-        const double hx = size.x * 0.5 / (v.zoom * viewerPixelAspect(v)), hy = size.y * 0.5 / v.zoom;
+        const double hx = size.x * 0.5 / (v.zoom * viewerPar(v)), hy = size.y * 0.5 / v.zoom;
         Box seen((int)std::floor(v.pan.x - hx), (int)std::floor(v.pan.y - hy), (int)std::ceil(v.pan.x + hx), (int)std::ceil(v.pan.y + hy));
         Box shown = v.res.format.box();
         if (!v.res.bbox.empty()) shown = shown.unite(v.res.bbox);
@@ -1209,6 +1638,7 @@ static bool drawViewerPanel(App& app, UiState& ui, ViewerState& v, Node* vn, boo
     if (v.fitPending && v.res.format.width > 0) viewerFit(v, size);
 
     ImVec2 center(p0.x + size.x * 0.5f, p0.y + size.y * 0.5f);
+    const float vpar = viewerPar(v);
     auto viewXf = [&] { return ViewXf{center, v.pan, v.zoom, viewerPixelAspect(v)}; };
     auto toScreen = [&](double x, double y) { return viewXf().toScreen(x, y); };
     auto toImage = [&](ImVec2 s) { return viewXf().toImage(s); };
@@ -1227,7 +1657,20 @@ static bool drawViewerPanel(App& app, UiState& ui, ViewerState& v, Node* vn, boo
         v.pan.y += before.y - after.y;
     }
     const bool midZoom = app.middleDragZooms || io.KeyAlt;  // middle-drag zoom: tablets without a wheel (issue #23)
-    if (ImGui::IsItemActive() && midZoom && ImGui::IsMouseDragging(ImGuiMouseButton_Middle)) {
+    // middle + left held together (a pen's side button, then the tip down) zooms, as in the node
+    // graph (#104); letting the tip up pans again
+    static ImVec2 penAnchor;
+    static bool penZoom = false;
+    const bool penBoth = ImGui::IsItemActive() && ImGui::IsMouseDown(ImGuiMouseButton_Middle) && ImGui::IsMouseDown(ImGuiMouseButton_Left);
+    if (penBoth && !penZoom) penAnchor = io.MousePos;
+    penZoom = penBoth;
+    if (penZoom) {
+        const ImVec2 before = toImage(penAnchor);
+        v.zoom = std::clamp(v.zoom * std::pow(1.006f, io.MouseDelta.x - io.MouseDelta.y), 0.02f, 64.0f);
+        const ImVec2 after = toImage(penAnchor);
+        v.pan.x += before.x - after.x;
+        v.pan.y += before.y - after.y;
+    } else if (ImGui::IsItemActive() && midZoom && ImGui::IsMouseDragging(ImGuiMouseButton_Middle)) {
         const ImVec2 anchor = io.MouseClickedPos[ImGuiMouseButton_Middle];  // about where the drag started
         const ImVec2 before = toImage(anchor);
         v.zoom = std::clamp(v.zoom * std::pow(1.006f, io.MouseDelta.x - io.MouseDelta.y), 0.02f, 64.0f);
@@ -1238,6 +1681,18 @@ static bool drawViewerPanel(App& app, UiState& ui, ViewerState& v, Node* vn, boo
                                   (io.KeyAlt && !io.KeyCtrl && ImGui::IsMouseDragging(ImGuiMouseButton_Left)))) {
         v.pan.x -= io.MouseDelta.x / (v.zoom * viewerPixelAspect(v));
         v.pan.y += io.MouseDelta.y / v.zoom;
+    }
+
+    // Following a Tracker: the view centre rides along with the track
+    if (!v.follow.empty()) {
+        Node* tn = app.node(v.follow);
+        if (!tn || tn->type != "Tracker") v.follow.clear();
+        else {
+            const track::H9 M = track::trackerMatrix(tn->params.data, app.frame);
+            double x, y;
+            M.apply(v.followRef[0], v.followRef[1], x, y);
+            if (std::isfinite(x) && std::isfinite(y)) v.pan = ImVec2((float)x, (float)y);
+        }
     }
 
     const ImVec2 imageMouse = toImage(io.MousePos);
@@ -1339,7 +1794,7 @@ static bool drawViewerPanel(App& app, UiState& ui, ViewerState& v, Node* vn, boo
     // Tell the renderer what is on screen (full-res pixels) and at which scale.
     // The request is padded so small pans don't need a new render.
     {
-        double sc = pickScale(v.zoom, v.resolutionDivisor);
+        double sc = v.fullRes ? 1.0 : pickScale(v.zoom, v.resolutionDivisor);
         if (app.comp->project.proxyMode) sc = std::min(sc, app.comp->project.proxyScale);
         ImVec2 a = toImage(p0), b = toImage(p1);
         Box visible((int)std::floor(std::min(a.x, b.x)), (int)std::floor(std::min(a.y, b.y)),
@@ -1348,16 +1803,26 @@ static bool drawViewerPanel(App& app, UiState& ui, ViewerState& v, Node* vn, boo
         if (off.x != 0 || off.y != 0)
             visible = visible.unite(Box(visible.x1 - (int)off.x, visible.y1 - (int)off.y, visible.x2 - (int)off.x, visible.y2 - (int)off.y));
         if(v.fullBuffer) visible=v.res.format.box();
-        const bool hasRoi = v.roiEnabled && !v.roi.empty();
-        if (hasRoi) visible = v.roi;
-        const bool covered = sc == v.reqScale && hasRoi == v.reqRoi && !v.reqRegion.empty() &&
-                             (hasRoi ? v.reqRegion == visible : visible.intersect(v.reqRegion) == visible);
+        const bool roi = v.roiEnabled && !v.roi.empty();
+        if (roi) {  // only what's inside the region of interest (#126)
+            visible = visible.intersect(v.roi);
+            if (visible.empty()) visible = v.roi;
+        }
+        bool covered = sc == v.reqScale && roi == v.reqRoi && !v.reqRegion.empty() && visible.intersect(v.reqRegion) == visible;
         if (!covered && !(active && app.viewPaused)) {
             int px = std::max(64, visible.width() / 3), py = std::max(64, visible.height() / 3);
-            v.reqRegion = (hasRoi || v.fullBuffer) ? visible : visible.pad(px, py);
+            v.reqRegion = visible.pad(px, py);
+            // Most of the image on screen: ask for all of it, so zooming out further (or back in)
+            // keeps every cached frame instead of rendering them again for the larger region (#137).
+            const Format& vf = v.res.format;
+            if (roi) v.reqRegion = v.reqRegion.intersect(v.roi);
+            else if (vf.width > 0 && vf.height > 0) {
+                const Box fb = vf.box();
+                if (v.reqRegion.intersect(fb).area() * 10 >= fb.area() * 6) v.reqRegion = v.reqRegion.unite(fb.pad(vf.width / 4 + 2, vf.height / 4 + 2));
+            }
             v.reqScale = sc;
-            v.reqRoi = hasRoi;
-            if (active) app.setViewWindow(v.reqRegion, sc);
+            v.reqRoi = roi;
+            if (active) app.setViewWindow(v.reqRegion, sc, roi);
         }
         if (!active && vn) {
             if (!ui.linkViewerPlayback && !v.timelineFrame) v.timelineFrame = app.frame;
@@ -1383,23 +1848,35 @@ static bool drawViewerPanel(App& app, UiState& ui, ViewerState& v, Node* vn, boo
         // Texture pixels are at render scale; draw them in full-res image coordinates.
         const Box& b = v.texBounds;
         const double s = v.texScale;
-        const auto drawImage = [&](unsigned int texture, ImVec2 offset) {
-            const bool restrict = v.cropFormat || v.roiEnabled;
-            if (restrict) {
-                Box clip = v.roiEnabled ? v.roi : res.format.box();
-                if (v.cropFormat) clip = clip.intersect(res.format.box());
-                if (clip.empty()) return;
-                dl->PushClipRect(toScreen(clip.x1 + offset.x, clip.y2 + offset.y),
-                                 toScreen(clip.x2 + offset.x, clip.y1 + offset.y), true);
+        // Shift+O: overscan off hides what lies outside the format
+        const bool clipFmt = (v.cropFormat || !v.overscan) && res.format.width > 0 && res.format.height > 0;
+        auto drawClipped = [&](unsigned tex, ImVec2 off, const DisplayParams& p) {
+            const ImVec2 a0 = toScreen(b.x1 / s + off.x, b.y2 / s + off.y), a1 = toScreen(b.x2 / s + off.x, b.y1 / s + off.y);
+            if (v.roiEnabled && !v.roi.empty())
+                dl->PushClipRect(toScreen(v.roi.x1 + off.x, v.roi.y2 + off.y), toScreen(v.roi.x2 + off.x, v.roi.y1 + off.y), true);
+            if (clipFmt) {
+                const ImVec2 f0 = toScreen(off.x, res.format.height + off.y), f1 = toScreen(res.format.width + off.x, off.y);
+                dl->PushClipRect(ImVec2(std::min(f0.x, f1.x), std::min(f0.y, f1.y)), ImVec2(std::max(f0.x, f1.x), std::max(f0.y, f1.y)), true);
             }
-            viewerDrawImage(dl, texture, toScreen(b.x1 / s + offset.x, b.y2 / s + offset.y),
-                            toScreen(b.x2 / s + offset.x, b.y1 / s + offset.y), ImVec2(0, 1), ImVec2(1, 0), dp);
-            if (restrict) dl->PopClipRect();
+            viewerDrawImage(dl, tex, a0, a1, ImVec2(0, 1), ImVec2(1, 0), p);
+            if (clipFmt) dl->PopClipRect();
+            if (v.roiEnabled && !v.roi.empty()) dl->PopClipRect();
         };
-        drawImage(v.tex, ImVec2(0, 0));
+        drawClipped(v.tex, ImVec2(0, 0), dp);
+        DisplayParams dpB = dp;  // Shift+D: the second copy's (and B's) channels
+        if (v.channelB >= 0) dpB.channel = v.channelB;
+        if (v.dual && !v.hasB && res.format.width > 0) {  // D: the same image twice, side by side or stacked
+            const ImVec2 off = dualOffset(v);
+            drawClipped(v.tex, off, dpB);
+            static const char* chName[] = {"RGB", "R", "G", "B", "A", "Luma"};
+            auto nm = [&](int c) { return c >= 0 && c <= 5 ? chName[c] : "?"; };
+            ImVec2 fa = toScreen(0, res.format.height), fb = toScreen(off.x, res.format.height + off.y);
+            dl->AddText(ImVec2(fa.x + 4, fa.y - 18), themeAccent(230), nm(v.channel));
+            dl->AddText(ImVec2(fb.x + 4, fb.y - 18), IM_COL32(90, 170, 255, 230), nm(dpB.channel));
+        }
         if (v.hasB && v.texB) {  // side by side / above and below: B in its place, labelled
             const ImVec2 off = sideOffset(v);
-            drawImage(v.texB, off);
+            drawClipped(v.texB, off, dpB);
             ImVec2 fa = toScreen(0, res.format.height), fb = toScreen(off.x, res.format.height + off.y);
             dl->AddText(ImVec2(fa.x + 4, fa.y - 18), themeAccent(230), ("A  " + nodeA).c_str());
             dl->AddText(ImVec2(fb.x + 4, fb.y - 18), IM_COL32(90, 170, 255, 230), ("B  " + nodeB).c_str());
@@ -1418,6 +1895,11 @@ static bool drawViewerPanel(App& app, UiState& ui, ViewerState& v, Node* vn, boo
         }
         if (v.roiEnabled && !v.roi.empty())
             dl->AddRect(toScreen(v.roi.x1, v.roi.y2), toScreen(v.roi.x2, v.roi.y1), IM_COL32(230, 180, 65, 230));
+        if (v.roiEnabled && !v.roi.empty()) {  // the region of interest (#126)
+            const ImVec2 r0 = toScreen(v.roi.x1, v.roi.y2), r1 = toScreen(v.roi.x2, v.roi.y1);
+            dl->AddRect(r0, r1, IM_COL32(255, 190, 80, 220), 0, 0, 1.5f);
+            dl->AddText(ImVec2(r0.x + 3, r0.y - 16), IM_COL32(255, 190, 80, 220), "ROI");
+        }
         // Format box and bbox (O toggles them).
         if (v.overlays) {
         if (v.showFormat) {
@@ -1469,21 +1951,39 @@ static bool drawViewerPanel(App& app, UiState& ui, ViewerState& v, Node* vn, boo
     PickerState& pk = ui.picker;
     // The picker belongs to its node's panel: closing or folding that panel, or going on to work in
     // another one, puts it down. Left armed, it took every click meant for a Roto or a handle.
-    if (pk.active && (!app.node(pk.node) || !app.panelShown(pk.node))) pk.active = false;
+    if (pk.active && pk.mode != "roi" && (!app.node(pk.node) || !app.panelShown(pk.node))) pk.active = false;
     // So does another node's viewer tool taking over (its panel opened, or clicked in: see nodePanel).
     {
         Node* tn = activeToolNode(app);
         const std::string tool = tn ? tn->name : "";
         if (tool != ui.pickerToolSeen) {
-            if (pk.active && !tool.empty() && tool != pk.node) pk.active = false;
+            if (pk.active && pk.mode != "roi" && !tool.empty() && tool != pk.node) pk.active = false;
             ui.pickerToolSeen = tool;
+        }
+    }
+    // Pixel analyzer: Shift+Ctrl+drag sets the region it measures
+    if (active && ui.showAnalyzer && !pk.active) {
+        const ImVec2 mi = toImage(io.MousePos);
+        if (v.hovered && io.KeyShift && io.KeyCtrl && !io.KeyAlt && ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
+            v.analyzeDrag = true;
+            v.analyzeStart = mi;
+        }
+        if (v.analyzeDrag) {
+            v.analyzeBox = Box((int)std::floor(std::min(v.analyzeStart.x, mi.x)), (int)std::floor(std::min(v.analyzeStart.y, mi.y)),
+                               (int)std::ceil(std::max(v.analyzeStart.x, mi.x)), (int)std::ceil(std::max(v.analyzeStart.y, mi.y)));
+            if (!ImGui::IsMouseDown(ImGuiMouseButton_Left)) v.analyzeDrag = false;
+        }
+        if (!v.analyzeBox.empty()) {
+            const ImVec2 r0 = toScreen(v.analyzeBox.x1, v.analyzeBox.y2), r1 = toScreen(v.analyzeBox.x2, v.analyzeBox.y1);
+            dl->AddRect(r0, r1, IM_COL32(120, 230, 160, 220), 0, 0, 1.5f);
+            dl->AddText(ImVec2(r0.x + 3, r0.y - 16), IM_COL32(120, 230, 160, 220), "Analyze");
         }
     }
     if (active && pk.active) {
         ImVec2 mi = toImage(io.MousePos);
         const Node* pickNode = pk.mode == "color" ? app.node(pk.node) : nullptr;
         const bool gradeInput = pickNode && pickNode->type == "Grade" && io.KeyCtrl && io.KeyAlt;
-        if (v.hovered && ImGui::IsKeyPressed(ImGuiKey_Escape)) pk.active = false;
+        if (v.hovered && ImGui::IsKeyPressed(ImGuiKey_Escape)) { if (pk.mode == "roi" && v.roi.empty()) v.roiEnabled = false; pk.active = false; }
         if (v.hovered && (!io.KeyAlt || gradeInput) && ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
             pk.dragging = true;
             pk.startImg = mi;
@@ -1500,7 +2000,16 @@ static bool drawViewerPanel(App& app, UiState& ui, ViewerState& v, Node* vn, boo
             int y2 = std::max(y1 + 1, (int)std::ceil(std::max(pk.startImg.y, mi.y)));
             float rgba[4] = {0, 0, 0, 1};
             bool ok = false;
-            if (pk.mode == "point") {  // an XY knob's crosshair: the clicked spot, in image pixels
+            if (pk.mode == "roi") {  // the region of interest: the dragged box
+                if ((x2 - x1) * (y2 - y1) >= 16) {
+                    v.roi = Box(x1, y1, x2, y2);
+                    v.roiEnabled = true;
+                } else if (v.roi.empty()) {
+                    v.roiEnabled = false;
+                }
+                v.reqRegion = Box();
+                pk.active = false;
+            } else if (pk.mode == "point") {  // an XY knob's crosshair: the clicked spot, in image pixels
                 std::string node = pk.node, knob = pk.knob;
                 const double x = std::round(mi.x * 10) / 10, y = std::round(mi.y * 10) / 10, fr = app.frame;
                 app.checkpoint();
@@ -1517,6 +2026,8 @@ static bool drawViewerPanel(App& app, UiState& ui, ViewerState& v, Node* vn, boo
                 std::snprintf(msg, sizeof msg, "%s.%s = %g %g", node.c_str(), knob.c_str(), x, y);
                 app.message(msg);
                 pk.active = false;
+            } else if (pk.mode == "keyer sample") {
+                keyerSample(app, pk.node, Box(x1, y1, x2, y2), io.KeyShift);
             } else if (pk.mode != "color") {
                 pickSpecial(app, pk, (int)std::floor(mi.x), (int)std::floor(mi.y));
             } else if (pk.fromInput || gradeInput) {
@@ -1558,6 +2069,8 @@ static bool drawViewerPanel(App& app, UiState& ui, ViewerState& v, Node* vn, boo
                            : pk.mode == "crypto remove" ? "PICK MATTES: click objects to remove them   Esc: stop"
                            : pk.mode == "focus"         ? "PICK FOCUS: click what should be sharp   Esc: stop"
                            : pk.mode == "point"         ? "PICK POINT: click to place it   Esc: stop"
+                           : pk.mode == "keyer sample"  ? "SAMPLE: drag a box over the colour to key (Shift: add to it)   Esc: stop"
+                           : pk.mode == "roi"           ? "ROI: drag a box to render inside   Esc: stop"
                            : pk.fromInput || gradeInput ? "PICK (input): click or drag over the screen   Esc: stop" : "PICK: click or drag   Esc: stop";
         dl->AddText(ImVec2(p0.x + 10, p1.y - 22), IM_COL32(255, 210, 120, 255), hint);
     }
@@ -1573,33 +2086,36 @@ static bool drawViewerPanel(App& app, UiState& ui, ViewerState& v, Node* vn, boo
         }
     }
 
+    const bool bareRoto = active && !v.overlays && rotoBrushActive(app, ui);
+
     // Roto shapes and tools (when a Roto node's properties are open): in the active viewer.
     if (!active) {
-    } else if (v.overlays) {
-        const ViewXf xf = viewXf();
+    } else if (v.overlays || bareRoto) {
+        ViewXf xf{center, v.pan, v.zoom, vpar};
         ui.viewerImage = {res.image && v.tex && !v.texBounds.empty() ? v.tex : 0u, v.texBounds, v.texScale, dp};
+        ui.roto.bare = !v.overlays;
         drawRotoViewer(app, ui, dl, p0, p1, xf, toolsHovered);
     }
     if (v.overlays) {
-        const ViewXf xf = viewXf();
+        ViewXf xf{center, v.pan, v.zoom, vpar};
         drawTrackerViewer(app, ui, dl, p0, p1, xf, toolsHovered);
     }
     if (v.overlays) {
-        const ViewXf xf = viewXf();
+        ViewXf xf{center, v.pan, v.zoom, vpar};
         drawPlanarViewer(app, ui, dl, p0, p1, xf, toolsHovered);
     }
     if (v.overlays) {
-        const ViewXf xf = viewXf();
+        ViewXf xf{center, v.pan, v.zoom, vpar};
         drawTransformViewer(app, ui, dl, p0, p1, xf, toolsHovered);
         drawKnobHandles(app, ui, dl, p0, p1, xf, toolsHovered);
     }
     if (v.overlays) {
-        const ViewXf xf = viewXf();
+        ViewXf xf{center, v.pan, v.zoom, vpar};
         drawViewer3DIn2D(app, ui, dl, p0, p1, xf, toolsHovered);
     }
     if (v.overlays && activeVanishCam(app)) {
-        ViewXf xf{center, v.pan, v.zoom};
-        drawVanishCamViewer(app, ui, dl, p0, p1, xf, (v.hovered || ImGui::IsItemActive()) && !pk.active);
+        ViewXf xf{center, v.pan, v.zoom, vpar};
+        drawVanishCamViewer(app, ui, dl, p0, p1, xf, (v.hovered || ImGui::IsItemActive()) && !pk.active && !ImGui::IsMouseDown(ImGuiMouseButton_Middle));
     }
     if (v.overlays && activeFlowField(app)) {
         const ViewXf xf = viewXf();
@@ -1637,8 +2153,8 @@ static bool drawViewerPanel(App& app, UiState& ui, ViewerState& v, Node* vn, boo
     // ---- info bar: format, bbox, pixel under the cursor
     dl->AddRectFilled(ImVec2(p0.x,p1.y),ImVec2(p1.x,p1.y+infoH+4),IM_COL32(0,0,0,255));
     ImGui::SetCursorScreenPos(ImVec2(p0.x + 6, p1.y + 4));
-    if(!res.image){const auto& f=app.comp->format;ImGui::Text("%dx%d  bbox: 0 0 1 1 channels: none",f.width,f.height);}
-    if (res.image) {
+    if(!cinema && !res.image){const auto& f=app.comp->format;ImGui::Text("%dx%d  bbox: 0 0 1 1 channels: none",f.width,f.height);}
+    if (res.image && !cinema) {
         ImGui::Text("%dx%d  bbox %d %d %d %d  %d ch  frame %g", res.format.width, res.format.height,
                             res.bbox.x1, res.bbox.y1, res.bbox.x2, res.bbox.y2, (int)res.image->channels.size(),
                             res.frame);
@@ -1697,6 +2213,8 @@ static bool drawViewerPanel(App& app, UiState& ui, ViewerState& v, Node* vn, boo
         ImGui::SetNextItemWidth(160);
         viewerResolutionCombo(v, "resolution");
         viewerDisplayOptions(v);
+        ImGui::Checkbox("full resolution (no automatic downscale)", &v.fullRes);
+        ImGui::Checkbox("overlays (shapes, handles, format, bbox)  [Q]", &v.overlays);
         ImGui::Checkbox("matte overlay  [M]", &v.matte);
         ImGui::Checkbox("deep samples under the cursor", &v.deepReadout);
         if (ImGui::IsItemHovered())
@@ -2084,6 +2602,8 @@ void drawViewer(App& app, UiState& ui) {
             ui.maximized.clear();
         }
     }
+    drawScopesPanel(app, ui);
+    drawAnalyzerPanel(app, ui);
     if (maxed) return;
     ImGuiWindow* mainWin = ImGui::FindWindowByName("Viewer");
     // Viewer menu > Split: the viewer area divided evenly between the viewers, side by side or stacked
