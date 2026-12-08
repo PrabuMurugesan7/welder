@@ -552,7 +552,8 @@ std::filesystem::path Comp::projectBaseDir() const {
 
 std::string Comp::resolvePath(const std::string& original) const {
     const std::string mapped = netpath::substitute(expandVars(original));
-    if (mapped.empty() || isAbsolutePath(mapped)) return mapped;
+    // Do not attach the local project drive to a POSIX render path on Windows.
+    if (mapped.empty() || mapped.front() == '/' || isAbsolutePath(mapped)) return mapped;
     const auto base = projectBaseDir();
     if (base.empty()) return mapped;
     return netpath::substitute((base / mapped).string());

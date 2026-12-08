@@ -368,7 +368,7 @@ Installed loadInstalled(const std::string& root) {
     if (j.contains("files") && j["files"].is_array())
         for (const auto& f : j["files"]) {
             const std::string p = str(f, "path");
-            if (p.empty() || p.find("..") != std::string::npos || P(p).is_absolute()) continue;
+            if (p.empty() || p.find("..") != std::string::npos || P(p).has_root_path()) continue;
             in.files.push_back({p, f.value("original", false)});
         }
     return in;
@@ -413,7 +413,7 @@ bool apply(const std::string& root, const std::string& newRoot, const std::vecto
     std::string why;
     bool ok = true;
     for (const Change& c : changes) {
-        if (c.path.empty() || c.path.find("..") != std::string::npos || P(c.path).is_absolute()) continue;
+        if (c.path.empty() || c.path.find("..") != std::string::npos || P(c.path).has_root_path()) continue;
         const fs::path dst = r / P(c.path), src = nr / P(c.path);
         std::error_code ec;
         const bool had = fs::exists(dst, ec);
