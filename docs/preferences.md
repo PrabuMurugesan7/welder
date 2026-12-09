@@ -1,6 +1,6 @@
 # Preferences
 
-Open **Edit > Preferences** or press **Shift+S**. Welder 0.2.6 / PFX Build 001 retains its existing application and launcher names.
+Open **Edit > Preferences** or press **Shift+S**. Welder 0.3.2 / PFX Build 003 retains its existing application and launcher names.
 
 The dialog follows the supplied reference layout: a compact category tree, square value fields, ruler sliders, X checkboxes, inset color swatches, section rules, a light title bar, and fixed bottom actions. The 28 distinct pages cover General, project defaults, performance, behaviors, and panels. Smaller windows scroll the content within the dialog.
 

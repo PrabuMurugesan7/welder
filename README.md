@@ -4,18 +4,62 @@ An open-source, node-based compositor in the classic node-based style: 32-bit fl
 pull-based tiled rendering, OpenFX plugins, and a translator that imports .nk scripts.
 
 <details>
-<summary><strong>Blur node development update — same 0.2.6 / PFX Build 001</strong></summary>
+<summary><strong>PFX studio build — Welder 0.3.2 / PFX Build 003</strong></summary>
 
-The Blur panel now exposes compact channel, filter, mask and animation menus,
-with linked or separate X/Y size, smoother numeric scrolling, automatic Roto
-alpha-mask activation, and a searchable picker for installed Windows fonts and styles.
-Curve expressions preserve their original values and keyframes, with live previews
-and Apply/OK controls. The existing `Welder.bat` launcher and version numbers remain in use.
+This fork is upstream Welder 0.3.2 plus the studio changes below. Launch it with `Welder.bat`;
+`Build Welder.bat` builds and packages it into `dist\Welder`. Help > Check for Updates and
+Report a Bug use this build's own repository (`WELDER_GITHUB_REPO`).
 
-- [Detailed update explanation](docs/updates/blur-node-update.txt)
-- [Blur control guide](docs/BLUR-CONTROLS.txt)
-- Examples: [Blur controls](examples/blur_controls.weld) and [working curve expression](examples/blur_curve_expression.weld)
-- [Full-resolution update image](docs/updates/blur-node-update.png) · [Smaller sharing image](docs/updates/blur-node-update-small.png)
+**Nodes**
+
+- **Relight**: lights a CG render again from its normals and position passes (up to three
+  point / directional lights, diffuse and specular), with mask and mix.
+- **LearnFix** (ML): learns a fix from a few hand-done frames and applies it across the shot.
+- **Referenced groups**: a Group can follow a shared, versioned `.sgizmo` file (Reload,
+  Publish New Version, Make Local), in the editor, on the command line and on the farm.
+- **Cryptomatte**: viewer-only preview of ID colours and picked mattes; custom layers scoped
+  to each source header.
+- **ReadGeo / WriteGeo**: native Alembic (Ogawa), USD, FBX and glTF / GLB import, and Alembic,
+  USD, FBX and .blend export; lights and cameras exchanged with Blender.
+
+**Panels and workspace**
+
+- Nuke-style node graph, viewer and grading controls: colour wheels, Merge connectors,
+  ColorCorrect Ranges, signed centred sliders, numeric wheel / scroll editing.
+- Compact Blur, Keyer, Merge, Grade, ColorCorrect, Transform and Write panels: channel menus,
+  format-specific Write controls (EXR, DPX, H.264 ...), a compact timeline.
+- Blur: linked or separate X/Y size, automatic Roto alpha-mask, curve expressions with live
+  preview and Apply / OK, and a picker for installed Windows fonts.
+- Reference-style **Preferences** (Shift+S, 28 pages) and sharper native text rendering.
+- Curve editor, dope sheet, pane menus, Backdrop styling from floating Properties.
+
+**Pipeline and I/O**
+
+- Timecode read from DPX, EXR and movie headers, written to DPX, shown in the viewer;
+  drop-frame timecode kept through movie, DPX and EXR writes.
+- Comp audio: a sound track in Project Settings, drawn in the timeline, played with the
+  viewer and muxed into movie Writes.
+- Native Cineon (.cin) read / write; DPX / Cineon Writes work in ACES comps.
+- Optional OpenImageIO reader; packaged OCIO SDKs and custom show configurations.
+- `welder stress` (heavy-comp memory and repeatability test) and `tools/nk_compare.py`
+  (Welder vs .nk render comparison).
+
+**Scripting**
+
+- Custom Python menus, a refined Script Editor and better .nk expression compatibility.
+- Write Python callbacks need permission for each render.
+- Recovery and Save As protect artist comps; project-relative render paths are mapped.
+
+**This update**
+
+- Write panel no longer draws its knobs twice (fixes the Dear ImGui "conflicting ID" warning).
+- Version moved from 0.2.6 to 0.3.2, keeping PFX Build 003.
+
+More: [Preferences](docs/preferences.md) · [Workspace and animation](docs/WORKSPACE_AND_ANIMATION.md) ·
+[Write controls and timeline](docs/write-controls-and-timeline.md) · [Keyer](docs/KEYER.md) ·
+[ColorCorrect](docs/COLORCORRECT.md) · [Cryptomatte viewer](docs/cryptomatte-viewer.md) ·
+[Blur controls](docs/BLUR-CONTROLS.txt) · [Blur update](docs/updates/blur-node-update.txt) ·
+[.nk comparison](docs/NK_COMPARE.md) · [Python menus](docs/PYTHON.md)
 
 ![Blur node update: controls, masks, expressions, numeric editing and installed fonts](docs/updates/blur-node-update-small.png)
 
