@@ -24,6 +24,16 @@ public:
     static ScriptRunner& instance();   // scripts the user runs
     static ScriptRunner& callbacks();  // init.py and its callbacks
 
+    struct MenuItem {
+        std::string label;
+        std::string code;  // Empty for menus.
+        std::vector<MenuItem> children;
+        bool fromStartup = false;
+    };
+    // Editor-wide menu tree. Read and updated only on the UI thread.
+    static const std::vector<MenuItem>& menus();
+    static bool isBuiltInMenu(const std::string& title);
+
     // Run a .py file (args: its sys.argv[1:]), or Python source (saved to a file first). False
     // (with a message in the output) when it can't start, or a script is running already.
     // thisNode: what welder.this_node() gives (a node's Python button).

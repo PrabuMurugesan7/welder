@@ -275,7 +275,6 @@ inline json defaults() {
          {"object_speed", 1.0},
          {"camera_speed", 1.0},
          {"ask_match_project", true},
-         {"unc_paths", true},
          {"roto_show_points", 0},
          {"mcp_enabled", false},
          {"mcp_port", 9471},
@@ -386,7 +385,6 @@ inline bool supported(const std::string &key) {
                                                "handle_2d_fg",
                                                "handle_transform_size",
                                                "ask_match_project",
-                                               "unc_paths",
                                                "mcp_enabled",
                                                "mcp_port",
                                                "mcp_remote"};

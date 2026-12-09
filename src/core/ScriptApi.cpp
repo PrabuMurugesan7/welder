@@ -332,7 +332,22 @@ json ScriptApi::call(const std::string& method, const json& p) {
                 {"first_frame", c.firstFrame},
                 {"last_frame", c.lastFrame},
                 {"fps", c.fps},
+                {"lock_range", c.project.lockRange},
+                {"in_point", c.project.hasInOut ? json(c.project.inPoint) : json()},
+                {"out_point", c.project.hasInOut ? json(c.project.outPoint) : json()},
+                {"proxy_mode", c.project.proxyMode},
+                {"proxy_scale", c.project.proxyScale},
+                {"project_directory", c.project.projectDir},
+                {"audio_file", c.project.audioFile},
+                {"audio_start", c.project.audioStart},
+                {"audio_gain_db", c.project.audioGainDb},
+                {"audio_mute", c.project.audioMute},
+                {"context", c.project.vars},
+                {"ocio_config", c.project.ocioConfig},
                 {"working_space", c.project.workingSpace},
+                {"integer_space", c.project.integerSpace},
+                {"viewer_display", c.project.viewerDisplay},
+                {"viewer_view", c.project.viewerView},
                 {"node_count", c.nodes.size()}};
     }
     if (method == "comp.set") {

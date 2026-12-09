@@ -11,7 +11,6 @@
 #include <limits>
 
 #include "Panels.h"
-#include "core/NetPath.h"
 #include "PanelKit.h"
 #include "nodes/Track.h"
 #include "core/Expr.h"
@@ -638,7 +637,18 @@ const NodeDef* gDef = nullptr;
 bool gLabelReset = false;  // the knob drawn now had its name double-clicked: back to its default
 void buttonAction(Ctx& c, const std::string& action);
 
-void label(const KnobDef& k) {
+void knobTooltip(const Ctx& c, const KnobDef& k, const std::string& detail = {}) {
+    if (k.name.empty() || k.type == Knob::Info || !ImGui::IsItemHovered(ImGuiHoveredFlags_ForTooltip)) return;
+    const bool ofx = k.name.rfind("values/", 0) == 0;
+    const std::string name = ofx ? k.name.substr(7) : k.name;
+    const std::string node = "welder.comp()[" + json(c.node->name).dump() + "]";
+    const std::string key = json(name).dump();
+    const std::string access = ofx ? "(" + node + "[\"values\"].raw or {}).get(" + key + ")"
+                                   : node + "[" + key + "]";
+    kit::scriptingTooltip(name.c_str(), access.c_str(), k.tip.c_str(), detail.c_str());
+}
+
+void label(const Ctx& c, const KnobDef& k) {
     if (k.sameLine) {  // on the previous knob's row, with a small label of its own
         ImGui::SameLine();
         // too little room left: wrap under the field column
@@ -658,14 +668,15 @@ void label(const KnobDef& k) {
             ImGui::PushStyleColor(ImGuiCol_Text, IM_COL32(200, 200, 200, 255));
             ImGui::TextUnformatted(k.label.c_str());
             ImGui::PopStyleColor();
-            if (!k.tip.empty() && ImGui::IsItemHovered()) ImGui::SetTooltip("%s", k.tip.c_str());
+            knobTooltip(c, k);
             ImGui::SameLine();
         }
         return;
     }
     if (!k.hideLabel && k.type != Knob::Bool) {  // checkboxes carry their label on the right, as is standard
         if (gDef && gDef->type == "Blur") ImGui::SetCursorPosX(8);
-        kit::rowLabel(k.label.c_str(), k.tip.c_str());
+        kit::rowLabel(k.label.c_str(), k.type == Knob::Info ? k.tip.c_str() : nullptr);
+        knobTooltip(c, k);
         if (ImGui::IsItemHovered() && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) gLabelReset = true;  // (#76)
     } else
         kit::skipLabel();
@@ -685,7 +696,7 @@ void numericKnob(Ctx& c, const KnobDef& k) {
     std::vector<std::string> exprs = expr::hasExpr(v) ? exprsOf(v, n, c.node, frame, &exprErr) : std::vector<std::string>{};
     const bool hasX = !exprs.empty();
 
-    label(k);
+    label(c, k);
     ImGui::PushID(k.name.c_str());
     {  // exposed as an input: what drives it
         auto commitL = [&](int comp, double val) {
@@ -1127,13 +1138,14 @@ void numericKnob(Ctx& c, const KnobDef& k) {
         ImGui::EndPopup();
     }
     if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenBlockedByActiveItem)) {
+        std::string tip;
         if (hasX) {
-            std::string tip;
             for (int i = 0; i < n; ++i)
                 if (!exprs[i].empty()) tip += (n > 1 ? std::string(n == 4 ? "rgba" : "xyzw").substr(i, 1) + ": " : "") + exprs[i] + "\n";
             if (!exprErr.empty()) tip += "error: " + exprErr + "\n";
-            ImGui::SetTooltip("%s(= to edit)", tip.c_str());
+            tip += "(= to edit)";
         }
+        if (!gKeyHovered) knobTooltip(c, k, tip);
         // the classic "=": the expression editor for the knob under the mouse
         if (!ImGui::GetIO().WantTextInput && ImGui::IsKeyPressed(ImGuiKey_Equal, false) && !ImGui::GetIO().KeyCtrl)
             openExprEditor(c, k, n, cur, defs);
@@ -1150,6 +1162,7 @@ void stringEdit(Ctx& c, const KnobDef& k, const std::string& curVal, float width
     tmp[sizeof(tmp) - 1] = 0;
     ImGui::SetNextItemWidth(width);
     bool enter = ImGui::InputText("##t", tmp, sizeof(tmp), ImGuiInputTextFlags_EnterReturnsTrue);
+    knobTooltip(c, k);
     buf = tmp;
     // Ctrl+double-click: the whole value (a long file path) shown in full under the field, wrapped;
     // again to fold it. Hovering a field too narrow for its text shows it whole.
@@ -1183,6 +1196,7 @@ void textEdit(Ctx& c, const KnobDef& k, const std::string& curVal, float width) 
     std::memcpy(tmp.data(), buf.data(), buf.size());
     ImGui::InputTextMultiline("##txt", tmp.data(), tmp.size(), ImVec2(width, ImGui::GetTextLineHeight() * 8),
                               ImGuiInputTextFlags_AllowTabInput);
+    knobTooltip(c, k);
     buf = tmp.data();
     std::string edited = curVal;
     const bool menu = kit::textMenu(edited);
@@ -2550,15 +2564,16 @@ void knobBody(Ctx& c, const KnobDef& k) {
             break;
     }
     ImGui::PushID(k.name.c_str());
-    label(k);
+    label(c, k);
     float avail = ImGui::GetContentRegionAvail().x;
     const Params& p = c.node->params;
     if (k.type == Knob::Bool) {
         bool b = getBool(c.node, k.name, k.def.is_boolean() ? k.def.get<bool>() : false);
-        if (kit::checkbox(k.hideLabel ? "##b" : (k.label + "##b").c_str(), &b, k.tip.c_str())) {  // label on the right, as is standard
+        if (kit::checkbox(k.hideLabel ? "##b" : (k.label + "##b").c_str(), &b)) {  // label on the right
             c.app.checkpoint();
             change(c, k.name, [b](json& j) { j = b; });
         }
+        knobTooltip(c, k);
     } else if (k.type == Knob::Choice) {
         if (c.node->type == "Blur" && k.name == "mask_channel") {
             blurChannelKnob(c, k, avail, true);
@@ -2988,13 +3003,6 @@ void knobBody(Ctx& c, const KnobDef& k) {
         }
     } else if (k.type == Knob::File) {
         stringEdit(c, k, p.str(k.name), avail - 30);
-        if (!ImGui::IsItemActive()) {  // a path typed on a mapped drive: its network form
-            const std::string cur = p.str(k.name, ""), unc = netpath::maybeUnc(cur);
-            if (unc != cur) {
-                const std::string key = k.name;
-                change(c, key, [unc](json& j) { j = unc; });
-            }
-        }
         ImGui::SameLine();
         const auto folderPos=ImGui::GetCursorScreenPos();
         const bool pick=c.node->type=="Write"?ImGui::InvisibleButton("##browse",ImVec2(20,ImGui::GetFrameHeight())):ImGui::Button("...");
@@ -3016,7 +3024,7 @@ void knobBody(Ctx& c, const KnobDef& k) {
                                  app->checkpoint();
                                  app->edit([name, key, path](Comp& comp) {
                                      if (Node* n = comp.find(name)) {
-                                         n->params.data[key] = netpath::maybeUnc(path);
+                                         n->params.data[key] = path;
                                          n->paramsChanged();
                                      }
                                  });
@@ -4475,7 +4483,7 @@ void infoKnob(Ctx& c, const KnobDef& k) {
         }
         return;
     }
-    label(k);
+    label(c, k);
     std::string text;
     if (k.info == "read_format") {
         if (in.is_object() && in.contains("format"))
@@ -4878,13 +4886,26 @@ void buttonAction(Ctx& c, const std::string& action) {
     }
 }
 
+std::string writePathType(const std::string& file, const std::string& fallback) {
+    const std::string filename = std::filesystem::path(file).filename().string();
+    const auto dot = filename.rfind('.');
+    // A leading dot is a format hint in Write, even before a basename is entered.
+    std::string type = dot != std::string::npos && dot + 1 < filename.size()
+                           ? filename.substr(dot + 1)
+                           : fallback;
+    for (char& ch : type) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    if (type == "jpg") return "jpeg";
+    if (type == "tif") return "tiff";
+    if (type == "tga") return "targa";
+    return type;
+}
+
 // A tab's knobs. A divider with a title opens a card (collapsible, titled) that
 // holds the knobs up to the next divider; "@card" opens one with no title; an
 // untitled divider is a line.
 void drawKnobs(Ctx& c, const NodeDef& def, const std::string& tab) {
     if(c.node->type=="Write"){
-        auto extension=[&]{std::string ext=std::filesystem::path(c.node->params.str("file")).extension().string();if(!ext.empty())ext.erase(ext.begin());if(ext.empty())ext=c.node->params.str("file_type");for(char& ch:ext)ch=(char)std::tolower((unsigned char)ch);return ext=="jpg"?std::string("jpeg"):ext=="tif"?std::string("tiff"):ext=="tga"?std::string("targa"):ext;};
-        const std::string ext=extension();
+        const std::string ext = writePathType(c.node->params.str("file"), c.node->params.str("file_type"));
         const bool isMovieOutput=ext=="mov" || ext=="mp4" || ext=="mxf" || ext=="mkv" || ext=="avi";
         auto set=[&](const std::string& key,json value){c.app.checkpoint();change(c,key,[value](json& v){v=value;});};
         auto section=[&](const char* text){
@@ -4947,7 +4968,7 @@ void drawKnobs(Ctx& c, const NodeDef& def, const std::string& tab) {
             if(k.name=="fps" && !findParam(c.node,k.name))k.def=c.node->comp->fps;
             if(k.name=="file_type"){k.def=ext;k.options={"","cin","dpx","exr","hdr","jpeg","mov","mxf","null","pic","png","sgi","targa","tiff","xpm","yuv","bmp","mkv","avi"};}
             if(k.name=="use_limit"){
-                ImGui::PushID("writeLimit");label(k);bool enabled=c.node->params.flag("use_limit",false);
+                ImGui::PushID("writeLimit");label(c, k);bool enabled=c.node->params.flag("use_limit",false);
                 if(kit::checkbox("limit to range",&enabled)){set("use_limit",enabled);if(enabled){if(!findParam(c.node,"first"))change(c,"first",[](json& v){v=1;});if(!findParam(c.node,"last"))change(c,"last",[](json& v){v=100;});}}
                 ImGui::PopID();return;
             }
@@ -4957,7 +4978,10 @@ void drawKnobs(Ctx& c, const NodeDef& def, const std::string& tab) {
                 const auto size=ImGui::CalcTextSize("main");d->AddText(ImVec2(p.x+(w-size.x)*.5f,p.y+ImGui::GetStyle().FramePadding.y),theme().text,"main");ImGui::SameLine(0,3);if(ImGui::SmallButton("=##writeViews"))ImGui::OpenPopup("write_views_menu");if(ImGui::BeginPopup("write_views_menu")){if(ImGui::Selectable("Reset to main view"))set("views","main");ImGui::EndPopup();}return;
             }
             if(k.type==Knob::Choice){
-                ImGui::PushID(name);label(k);const auto raw=getString(c.node,k.name,k.def.is_string()?k.def.get<std::string>():"");
+                ImGui::PushID(name);
+                label(c, k);
+                std::string raw = getString(c.node, k.name, k.def.is_string() ? k.def.get<std::string>() : "");
+                if (k.name == "file_type" && raw.empty()) raw = ext;
                 std::vector<std::pair<std::string,std::string>> options;for(const auto& v:k.options)options.emplace_back(v,optionLabel(name,v));
                 combo("##choice",optionLabel(name,raw),k.width>0?k.width:140,options,[&](const std::string& value){set(name,value);},[&](const std::string& value){return k.name!="file_type" || value.empty() || value=="null" || value=="exr" || value=="dpx" || value=="cin" || value=="hdr" || value=="jpeg" || value=="mov" || value=="mp4" || value=="mxf" || value=="png" || value=="targa" || value=="tiff" || value=="bmp" || value=="mkv" || value=="avi";});
                 ImGui::PopID();return;

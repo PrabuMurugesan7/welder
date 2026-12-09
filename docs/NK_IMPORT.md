@@ -69,9 +69,11 @@ comment line .nk apps skip, so a copy pasted back into Welder loses nothing.
   expressions (`{"expr": ...}`, see FILE_FORMAT.md), with node names resolved
   inside groups first and .nk knob names mapped to Welder's (Grade `white` ->
   `gain` ...). A per-component link to a vector knob (`{T.translate}` in
-  each slot) reads the same component, as is standard. Other TCL (`[python ...]`,
-  `[knob ...]`, `[if ...]`) is not run: the knob keeps its default and the
-  report says so.
+  each slot) reads the same component, as is standard. Braced numeric
+  Tcl forms such as `[expr {[value T.translate.x] * 2}]` and
+  `[if {$frame > 10} {expr {1}} else {expr {0}}]` use Welder's numeric
+  evaluator, with Welder's floating-point arithmetic. Commands such as `[python ...]` and `[knob ...]` are reported
+  and the knob keeps its default.
 * Backdrops (label without HTML, colour, size, font size, z order) and sticky notes.
 * Clones (copied), disabled nodes (kept disabled), node colours (`tile_color`, shown in the graph).
 * The Node tab: label (with `[value knob]` expanded in the graph), font size, hide input, lifetime (use lifetime, start / end).
@@ -156,7 +158,7 @@ comment line .nk apps skip, so a copy pasted back into Welder loses nothing.
 
 ## Known gaps (next up)
 
-* **TCL in expressions** beyond `[frame]` and `[value …]` (Python callbacks, `[knob …]`, `[if …]`) isn't run; the knob keeps its default and is reported.
+* **TCL in expressions** supports `[frame]`, numeric `[value …]`, braced numeric `[expr {...}]` and numeric `[if ...]`. Other commands and Tcl file path substitutions require manual translation.
 * Expressions on knobs the importer reads through a computation (rather than copying them straight over) fall back to the default and are reported.
 * **Colour management**: the Root's OCIO / colour settings become `project.color`, and Read / Write colour spaces map to the OCIO studio config's names (the classic default spaces, ACES and camera spaces). Spaces the studio config doesn't have (e.g. the classic app-default "Cineon") are reported; use raw + Log2Lin for Cineon.
 * **Primatte, Tracker3, lights and shaders, Deep, Text.** Gizmos whose .gizmo file isn't on the gizmo path stay placeholders.

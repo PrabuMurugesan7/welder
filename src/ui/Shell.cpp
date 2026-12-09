@@ -17,7 +17,6 @@
 #include "McpService.h"
 #include "ScriptRunner.h"
 #include "core/Mcp.h"
-#include "core/NetPath.h"
 #include "PanelKit.h"
 #include "core/CacheDir.h"
 #include "core/Brand.h"
@@ -366,6 +365,35 @@ std::string workspaceLayout(int slot) {
     return readWorkspace(slot, nullptr, &ini) ? ini : "";
 }
 
+static void drawPythonMenuItems(App& app, UiState& ui, const ScriptRunner::MenuItem& menu,
+                                const std::string& prefix = "") {
+    ScriptRunner& scripts = ScriptRunner::instance();
+    const std::string path = prefix + menu.label + " / ";
+    for (const auto& item : menu.children) {
+        if (item.code.empty()) {
+            if (ImGui::BeginMenu(item.label.c_str())) {
+                drawPythonMenuItems(app, ui, item, path);
+                ImGui::EndMenu();
+            }
+        } else if (ImGui::MenuItem(item.label.c_str(), nullptr, false, !scripts.running())) {
+            ui.openScriptEditor();
+            scripts.runCode(app, item.code, path + item.label);
+        }
+    }
+}
+
+static void drawPythonMenuExtension(App& app, UiState& ui, const char* title) {
+    for (const auto& menu : ScriptRunner::menus()) {
+        if (menu.label == title && !menu.children.empty()) {
+            ImGui::Separator();
+            ImGui::PushID("##pythonMenu");
+            drawPythonMenuItems(app, ui, menu);
+            ImGui::PopID();
+            break;
+        }
+    }
+}
+
 void drawMenuBar(App& app, UiState& ui) {
     drawSaveWorkspace(app, ui);
     tickUpdates(app, ui);
@@ -407,14 +435,6 @@ void drawMenuBar(App& app, UiState& ui) {
             ImGui::EndMenu();
         }
         if (ImGui::MenuItem("Import .nk Script...")) doImport(app, ui);
-        if (ImGui::MenuItem("Convert network drive paths to UNC")) {
-            app.checkpoint();
-            app.edit([&app](Comp& c) {
-                const int n = netpath::convertComp(c);
-                app.message(n ? "converted " + std::to_string(n) + " path(s) to their network (UNC) form"
-                              : "no paths on mapped network drives to convert");
-            });
-        }
         if (ImGui::MenuItem("Export .nk Script...")) doExportNk(app, ui);
         ImGui::Separator();
         if (ImGui::MenuItem("Save", keymap::label("global.save"))) doSave(app, ui);
@@ -424,6 +444,7 @@ void drawMenuBar(App& app, UiState& ui) {
         ImGui::Separator();
         if (ImGui::MenuItem("Close Comp", keymap::label("global.close"))) ui.dropOpenComp = kNewComp;
         if (ImGui::MenuItem("Quit", keymap::label("global.quit"))) ui.requestQuit = true;
+        drawPythonMenuExtension(app, ui, "File");
         ImGui::EndMenu();
     }
     if (ImGui::BeginMenu("Edit")) {
@@ -443,6 +464,7 @@ void drawMenuBar(App& app, UiState& ui) {
         if (ImGui::MenuItem("Preferences...", keymap::label("global.preferences"))) ui.showPrefs = true;
         if (ImGui::MenuItem("Display and playback preferences...")) ui.showDisplayPrefs = true;
         if (ImGui::MenuItem("Keyboard Shortcuts...")) ui.showShortcuts = true;
+        drawPythonMenuExtension(app, ui, "Edit");
         ImGui::EndMenu();
     }
     if (ImGui::BeginMenu("Workspace")) {
@@ -467,10 +489,7 @@ void drawMenuBar(App& app, UiState& ui) {
         if (!ui.maximized.empty() && ImGui::MenuItem("Restore Panels", "Space")) ui.maximized.clear();
         ImGui::Separator();
         // bring a panel to the front (a tab hidden behind others, or a floating one)
-        if (ImGui::MenuItem("Script Editor")) {
-            ui.showScriptEditor = true;
-            ImGui::SetWindowFocus("Script Editor");
-        }
+        if (ImGui::MenuItem("Script Editor")) ui.openScriptEditor();
         if (ImGui::MenuItem("Messages", nullptr, gMessagesVisible && !ui.closedPanels.count("Messages"))) {
             gMessagesVisible = !gMessagesVisible || ui.closedPanels.count("Messages");
             ui.closedPanels.erase("Messages");
@@ -482,6 +501,7 @@ void drawMenuBar(App& app, UiState& ui) {
                 ui.focusPanel = w;
             }
         drawScriptsMenu(app,ui);
+        drawPythonMenuExtension(app, ui, "Workspace");
         ImGui::EndMenu();
     }
     if (ImGui::BeginMenu("Viewer")) {
@@ -547,6 +567,7 @@ void drawMenuBar(App& app, UiState& ui) {
             ui.showPerf = !ui.showPerf;
             app.setProfiling(ui.showPerf);
         }
+        drawPythonMenuExtension(app, ui, "Viewer");
         ImGui::EndMenu();
     }
     if (ImGui::BeginMenu("Render")) {
@@ -582,11 +603,13 @@ void drawMenuBar(App& app, UiState& ui) {
             }
             ImGui::EndMenu();
         }
+        drawPythonMenuExtension(app, ui, "Render");
         ImGui::EndMenu();
     }
     if(ImGui::BeginMenu("Cache")){
         if(ImGui::MenuItem("Clear cached buffers"))app.clearCaches();
         if(ImGui::MenuItem("Cache playback range",nullptr,app.precaching()))app.setPrecache(!app.precaching());
+        drawPythonMenuExtension(app, ui, "Cache");
         ImGui::EndMenu();
     }
     if (ImGui::BeginMenu("Help")) {
@@ -623,6 +646,12 @@ void drawMenuBar(App& app, UiState& ui) {
         }
         if (ImGui::IsItemHovered()) ImGui::SetTooltip("Asks GitHub whether there is a newer Welder than %s", update::installedVersion());
         if (ImGui::MenuItem("About Welder")) ui.showAbout = true;
+        drawPythonMenuExtension(app, ui, "Help");
+        ImGui::EndMenu();
+    }
+    for (const auto& menu : ScriptRunner::menus()) {
+        if (ScriptRunner::isBuiltInMenu(menu.label) || !ImGui::BeginMenu(menu.label.c_str())) continue;
+        drawPythonMenuItems(app, ui, menu);
         ImGui::EndMenu();
     }
     // Title / status on the right.
@@ -842,7 +871,7 @@ void drawToolbar(App& app, UiState& ui) {
                 if(app.selection.empty())ImGui::TextDisabled("Select an image node");
                 for(const auto& name:app.selection){const auto info=app.nodeInfo(name);ImGui::Text("%s",name.c_str());ImGui::Text("%d x %d",info.format.width,info.format.height);for(const auto& ch:info.channels)ImGui::TextUnformatted(ch.c_str());}
             } else if(cat=="Tools") {
-                if(ImGui::MenuItem("Script Editor"))ui.showScriptEditor=true;
+                if (ImGui::MenuItem("Script Editor")) ui.openScriptEditor();
                 if(ImGui::MenuItem("Preferences"))ui.showPrefs=true;
             } else if(cat=="Toolsets") {
                 for(const char* type:{"Group","Backdrop","NoOp"})if(ImGui::MenuItem(type))createNode(app,ui,type);
@@ -1687,14 +1716,6 @@ static void drawDisplayPreferences(App& app, UiState& ui) {
     if (kit::checkbox("Offer to match the project to the first Read", &app.askMatchProject,
                       "When a new script's first Read gets its media, ask whether to set the project's frame range and resolution to it"))
         app.saveSettings();
-    ImGui::SeparatorText("Network drives");
-    if (kit::checkbox("Use the network path (\\\\server\\share) for mapped drives", &app.uncPaths,
-                      "Files picked, dropped or typed on a mapped drive letter (S:\\...) are stored with the drive's real "
-                      "network path (\\\\server\\share\\...), so the script works on the farm and other machines.\n"
-                      "File > Convert network drive paths to UNC does it for a whole script.")) {
-        netpath::enabled() = app.uncPaths;
-        app.saveSettings();
-    }
     ImGui::SeparatorText("Python");
     {
         kit::rowLabel("interpreter", "The Python that runs scripts (the Script Editor, the Scripts menu, init.py): a path to\n"
@@ -2565,7 +2586,6 @@ void drawDialogs(App& app, UiState& ui) {
     drawMatchProject(app, ui);
     drawMetadata(app, ui);
     drawPerformance(app, ui);
-    drawScriptEditor(app, ui);
     drawPreferences(app, ui);
     drawDisplayPreferences(app, ui);
     drawUpdateDialog(app, ui);

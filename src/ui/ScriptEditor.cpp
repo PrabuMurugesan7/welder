@@ -24,7 +24,9 @@ struct EditorState {
     bool loaded = false;
     bool dirty = false;          // not written to script_editor.py yet
     std::string file;            // the .py it was opened from / saved to ("" = the scratch buffer)
+    std::string outputText;
     uint64_t shownSerial = 0;
+    float outputRatio = 0.42f;
     bool history=true;
     bool wasRunning=false;
     bool follow = true;          // the output scrolls with new lines
@@ -151,7 +153,8 @@ void drawScriptEditor(App& app, UiState& ui) {
     EditorState& s = ed();
     if(s.wasRunning && !r.running() && r.lastExitCode()==0 && app.preferences.value("script_clear_success",false)){s.code.clear();s.dirty=true;}
     s.wasRunning=r.running();
-    ImGui::SetNextWindowSize(ImVec2(ImGui::GetFontSize() * 46, ImGui::GetFontSize() * 34), ImGuiCond_FirstUseEver);
+    if (ui.maximized.empty())
+        ImGui::SetNextWindowSize(ImVec2(ImGui::GetFontSize() * 46, ImGui::GetFontSize() * 34), ImGuiCond_FirstUseEver);
     bool open = true;
     if (!ImGui::Begin(ui.win("Script Editor").c_str(), &open)) {
         ImGui::End();
@@ -225,46 +228,64 @@ void drawScriptEditor(App& app, UiState& ui) {
         ImGui::TextDisabled(cb.watchCount() ? "| callbacks on (%d)" : "| init.py running", cb.watchCount());
         if (ImGui::IsItemHovered()) ImGui::SetTooltip("init.py is connected: its welder.on() handlers run as events happen (Scripts menu: stop or restart)");
     }
-    // ---- the code, then the output
-    const float avail = ImGui::GetContentRegionAvail().y;
-    const float codeH = std::max(ImGui::GetTextLineHeight() * 4, avail * 0.58f);
-    ImGui::PushFont(preferenceFont(app.preferences.value("script_font",std::string("Courier New"))),uiFontPixels(app.preferences.value("script_font_size",10.f),theme().uiScale));
-    if (ImGui::InputTextMultiline("##code", s.code.data(), s.code.capacity() + 1, ImVec2(-1, codeH),
+    const ImVec2 available = ImGui::GetContentRegionAvail();
+    const float spacing = ImGui::GetStyle().ItemSpacing.y;
+    const float dividerHeight = std::max(4.0f, ImGui::GetFontSize() * 0.35f);
+    const float paneHeight = std::max(2.0f, available.y - dividerHeight - 2 * spacing);
+    const float minHeight = std::min(paneHeight * 0.5f, ImGui::GetTextLineHeight() * 3);
+    float outputHeight = std::clamp(paneHeight * s.outputRatio, minHeight, paneHeight - minHeight);
+    float codeHeight = paneHeight - outputHeight;
+    const ImVec2 top = ImGui::GetCursorScreenPos();
+    const float dividerY = top.y + outputHeight + spacing;
+    const ImRect divider(top.x, dividerY, top.x + std::max(1.0f, available.x), dividerY + dividerHeight);
+    if (ImGui::SplitterBehavior(divider, ImGui::GetID("##outputDivider"), ImGuiAxis_Y,
+                                &outputHeight, &codeHeight, minHeight, minHeight, 0.0f, 0.0f))
+        s.outputRatio = outputHeight / paneHeight;
+
+    const ImGuiID outputId = ImGui::GetID("##out");
+    const bool outputActive = ImGui::GetActiveID() == outputId;
+    const ImGuiInputTextState* outputState = outputActive ? ImGui::GetInputTextState(outputId) : nullptr;
+    // Keep selection offsets stable while the runner appends or trims its log.
+    const bool outputChanged = r.outputSerial() != s.shownSerial && !(outputState && outputState->HasSelection());
+    if (outputChanged) {
+        s.outputText = r.output();
+        s.shownSerial = r.outputSerial();
+    }
+
+    ImGui::PushFont(preferenceFont(app.preferences.value("script_font", std::string("Courier New"))),
+                    uiFontPixels(app.preferences.value("script_font_size", 10.f), theme().uiScale));
+    ImGuiWindow* parent = ImGui::GetCurrentWindow();
+    const int childCount = parent->DC.ChildWindows.Size;
+    ImGui::InputTextMultiline("##out", s.outputText.data(), s.outputText.size() + 1, ImVec2(-1, outputHeight),
+                              ImGuiInputTextFlags_ReadOnly | ImGuiInputTextFlags_WordWrap);
+    if (parent->DC.ChildWindows.Size > childCount) {
+        ImGuiWindow* output = parent->DC.ChildWindows.back();
+        if (output->ChildId == outputId) {
+            const bool atBottom = output->Scroll.y >= output->ScrollMax.y - 5;
+            if (outputChanged && s.follow && !ImGui::IsItemActive() && atBottom)
+                ImGui::SetScrollY(output, output->DC.CursorMaxPos.y - output->DC.CursorStartPos.y);
+            s.follow = atBottom;
+        }
+    }
+    ImGui::Dummy(ImVec2(std::max(1.0f, available.x), dividerHeight));
+
+    const ImGuiID runShortcutId = ImGui::GetID("##runShortcut");
+    bool runRequested = false;
+    if (ImGui::GetActiveID() == codeId && ImGui::GetIO().KeyCtrl) {
+        for (ImGuiKey key : {ImGuiKey_Enter, ImGuiKey_KeypadEnter}) {
+            if (ImGui::IsKeyPressed(key, ImGuiInputFlags_None, codeId)) {
+                // Consume Ctrl+Enter before the multiline widget uses it to finish editing.
+                ImGui::SetKeyOwner(key, runShortcutId, ImGuiInputFlags_LockUntilRelease);
+                runRequested = true;
+            }
+        }
+    }
+    if (ImGui::InputTextMultiline("##code", s.code.data(), s.code.capacity() + 1, ImVec2(-1, std::max(1.0f, codeHeight)),
                                   ImGuiInputTextFlags_AllowTabInput | ImGuiInputTextFlags_CallbackResize, resizeCb, &s.code))
         s.dirty = true;
     ImGui::PopFont();
     if (ImGui::IsItemDeactivated()) saveScratch();
-    const bool codeFocused = ImGui::IsItemActive();
-    if (codeFocused && !running && ImGui::GetIO().KeyCtrl &&
-        (ImGui::IsKeyPressed(ImGuiKey_Enter) || ImGui::IsKeyPressed(ImGuiKey_KeypadEnter)))
-        runBuffer(app, codeId);
-    ImGui::BeginChild("##out", ImVec2(-1, -1), ImGuiChildFlags_Borders, ImGuiWindowFlags_HorizontalScrollbar);
-    const std::string& out = r.output();
-    // tracebacks and Welder's own failure notes in red
-    size_t pos = 0;
-    bool inTrace = false;
-    while (pos < out.size()) {
-        size_t e = out.find('\n', pos);
-        if (e == std::string::npos) e = out.size();
-        const std::string_view line(out.data() + pos, e - pos);
-        if (line.rfind("Traceback", 0) == 0) inTrace = true;
-        const bool note = line.rfind("[", 0) == 0;
-        const bool bad = inTrace || (note && (line.find("exited with") != std::string_view::npos || line.find("cannot") != std::string_view::npos ||
-                                              line.find("stopped") != std::string_view::npos));
-        if (bad) ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1, .5f, .45f, 1));
-        else if (note) ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
-        ImGui::TextUnformatted(line.data(), line.data() + line.size());
-        if (bad || note) ImGui::PopStyleColor();
-        // a traceback ends at its exception line (not indented)
-        if (inTrace && line.rfind("Traceback", 0) != 0 && !line.empty() && line[0] != ' ') inTrace = false;
-        pos = e + 1;
-    }
-    if (r.outputSerial() != s.shownSerial) {
-        s.shownSerial = r.outputSerial();
-        if (s.follow) ImGui::SetScrollHereY(1.0f);
-    }
-    s.follow = ImGui::GetScrollY() >= ImGui::GetScrollMaxY() - 5;
-    ImGui::EndChild();
+    if (runRequested && !r.running()) runBuffer(app, codeId);
     ImGui::End();
     if (!open) ui.showScriptEditor = false;
 }
@@ -413,17 +434,20 @@ void editPythonButtons(App& app, Node* n) {
 void drawScriptsMenu(App& app, UiState& ui) {
     if (!ImGui::BeginMenu("Scripts")) return;
     ScriptRunner& r = ScriptRunner::instance();
-    if (ImGui::MenuItem("Script Editor", nullptr, ui.showScriptEditor)) ui.showScriptEditor = !ui.showScriptEditor;
+    if (ImGui::MenuItem("Script Editor", nullptr, ui.showScriptEditor)) {
+        if (ui.showScriptEditor) ui.showScriptEditor = false;
+        else ui.openScriptEditor();
+    }
     if (ImGui::MenuItem("Run Script File...", nullptr, false, !r.running()))
         openFileDialog(ui, "Run a Python script", false, {".py"}, [&app, &ui](const std::string& p) {
-            ui.showScriptEditor = true;  // (its output)
+            ui.openScriptEditor();  // (its output)
             ScriptRunner::instance().runFile(app, p);
         }, ScriptRunner::scriptDirs().front());
     if (ImGui::MenuItem("Stop Script", nullptr, false, r.running())) r.stop();
     ImGui::Separator();
     ScriptRunner& cb = ScriptRunner::callbacks();
     if (ImGui::MenuItem(cb.running() ? "Restart Callbacks (init.py)" : "Start Callbacks (init.py)")) {
-        ui.showScriptEditor = true;  // (its output)
+        ui.openScriptEditor();  // (its output)
         cb.restart(app);
     }
     if (ImGui::IsItemHovered())
@@ -438,7 +462,7 @@ void drawScriptsMenu(App& app, UiState& ui) {
         else s.code = kInitExample;
         s.file = ScriptRunner::initPath();
         s.dirty = true;
-        ui.showScriptEditor = true;
+        ui.openScriptEditor();
     }
     // the .py files in the scripts folders, a submenu per subfolder
     bool any = false;
@@ -463,7 +487,7 @@ void drawScriptsMenu(App& app, UiState& ui) {
         for (auto& f : files) {
             if (!any) any = true;
             if (ImGui::MenuItem((f.stem().string() + "##" + f.string()).c_str(), nullptr, false, !r.running())) {
-                ui.showScriptEditor = true;
+                ui.openScriptEditor();
                 r.runFile(app, f.string());
             }
             if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", f.string().c_str());

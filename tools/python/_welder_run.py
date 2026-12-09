@@ -26,7 +26,7 @@ def main():
     except OSError:
         pass
     here = os.path.dirname(os.path.abspath(__file__))  # tools/python: the welder package
-    sys.path[0] = os.path.dirname(os.path.abspath(script))  # (as for `python script.py`)
+    sys.path.insert(0, os.path.dirname(os.path.abspath(script)))  # Keep the embedded standard library on sys.path.
     if here not in sys.path:
         sys.path.insert(1, here)
     sys.argv = [script] + sys.argv[3:]

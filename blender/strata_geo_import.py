@@ -17,6 +17,9 @@ import hashlib
 import json
 import math
 import os
+import shutil
+import subprocess
+import tempfile
 import struct
 import sys
 import traceback
@@ -48,7 +51,21 @@ def load():
     bpy.ops.wm.read_factory_settings(use_empty=True)
     ext = os.path.splitext(src)[1].lower()
     if ext == ".abc":
-        call_op(bpy.ops.wm.alembic_import, filepath=src, as_background_job=False, set_frame_range=True)
+        with open(src, "rb") as stream:
+            legacy = stream.read(8) == b"\x89HDF\r\n\x1a\n"
+        converter = argv[2] if len(argv) > 2 and os.path.isfile(argv[2]) else shutil.which("abcconvert")
+        archive = src
+        if legacy and converter:
+            # Blender samples the archive again as frames change. Keep it with this import cache.
+            archive = os.path.join(outdir, "legacy-ogawa.abc")
+            with tempfile.TemporaryDirectory(dir=outdir) as tmp:
+                converted = os.path.join(tmp, "converted.abc")
+                subprocess.run([converter, "-toOgawa", src, converted], check=True)
+                os.replace(converted, archive)
+        result = call_op(bpy.ops.wm.alembic_import, filepath=archive, as_background_job=False, set_frame_range=True)
+        if "FINISHED" not in result or (legacy and not converter and not bpy.context.scene.objects):
+            raise RuntimeError("Could not import Alembic archive " + src +
+                               (" (HDF5 requires an HDF5-enabled abcconvert or Blender)" if legacy else ""))
     elif ext in (".usd", ".usda", ".usdc", ".usdz"):
         call_op(bpy.ops.wm.usd_import, filepath=src, set_frame_range=True, import_cameras=True, import_lights=True,
                 import_meshes=True, import_materials=False, import_curves=True)

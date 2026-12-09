@@ -1733,6 +1733,13 @@ int main(int argc, char** argv) {
         CHECK_NEAR(ev("frame * 2", 5), 10, 1e-12);
         CHECK_NEAR(ev("t + x", 3), 6, 1e-12);
         CHECK_NEAR(ev("[frame] + 1", 4), 5, 1e-12);
+        CHECK_NEAR(ev("[expr {pow2([frame] - 1) + logb(4)}]", 4), 12, 1e-12);
+        CHECK_NEAR(ev("[if {$frame < 3} then {expr {10}} elseif {$frame == 4} {expr {20}} else {expr {Missing.size}}]", 4),
+                   20, 1e-12);
+        CHECK_NEAR(ev("equal(4, 3, 4) + inrange(7, 1, 3, 6, 7) + lerp(0, 10, 2, 20, 1)"), 17, 1e-12);
+        CHECK_NEAR(ev("frame() + x() + true() + false() + cos(pi())", 4), 8, 1e-12);
+        CHECK(!expr::check("[if {1} {expr {2}} else {set x 3}]").empty());
+        CHECK(!expr::check("[expr {1 + [exec x]}]").empty());
         CHECK_NEAR(ev("frame > 3 ? 10 : 20", 4), 10, 1e-12);
         CHECK_NEAR(ev("frame > 3 && frame < 5 || 0", 4), 1, 1e-12);
         CHECK_NEAR(ev("sin(pi / 2) + cos(0) + abs(-2) + floor(1.7) + ceil(1.2)"), 7, 1e-12);
@@ -3828,6 +3835,26 @@ int main(int argc, char** argv) {
         c["pre"] = "relative";
         CHECK_NEAR(params::evalCurve(c, -3), -3, 1e-9);
         CHECK_NEAR(params::evalCurve(c, 4), 4, 1e-9);  // between the keys: unchanged
+    });
+
+    test("Text: nested numeric Tcl renders the same glyphs as literal text", [] {
+        auto textComp = [](const std::string& message) {
+            return comp(json::array({{{"name", "T"}, {"type", "Text"},
+                                      {"params", {{"message", message}, {"size", 26}, {"box", {0, 0, 160, 60}}}}}}), 160, 60);
+        };
+        auto expression = textComp("[if {equal([frame],2)} {expr {10+[value root.first_frame]}} else {expr {0}}]");
+        expression->firstFrame = 1001;
+        auto literal = textComp("1011");
+        auto got = render(*expression, "T", 2), want = render(*literal, "T", 2);
+        bool visible = false;
+        double worst = 0;
+        for (int y = 0; y < 60; ++y) for (int x = 0; x < 160; ++x) {
+            const float alpha = px(want, x, y, "A");
+            worst = std::max(worst, (double)std::abs(px(got, x, y, "A") - alpha));
+            visible |= alpha > .5f;
+        }
+        CHECK(visible);
+        CHECK(worst < 1e-6);
     });
 
     test("Text: outline, drop shadow, box behind, text only, more operations; the same in any tiles (#108)", [] {
@@ -7118,33 +7145,7 @@ Connections:  {
             for (const char* ch : {"R", "G", "B", "A"}) CHECK_NEAR(px(image, 1, 1, ch), px(viewer, 1, 1, ch), 1e-5);
         }
     });
-    test("Network drives: mapped drive letters to UNC paths", [] {
-        auto saved = netpath::resolver();
-        netpath::resolver() = [](char d) -> std::string {
-            if (d == 'S' || d == 's') return "\\\\server\\share";
-            if (d == 'T') return "\\\\farm\\renders\\";  // (a trailing separator)
-            return "";                                     // C: is local
-        };
-        CHECK(netpath::toUnc("S:\\shots\\sh010\\plate.####.exr") == "\\\\server\\share\\shots\\sh010\\plate.####.exr");
-        CHECK(netpath::toUnc("s:/shots/a.exr") == "//server/share/shots/a.exr");
-        CHECK(netpath::toUnc("T:\\out\\x.mov") == "\\\\farm\\renders\\out\\x.mov");
-        CHECK(netpath::toUnc("S:") == "\\\\server\\share\\");
-        CHECK(netpath::toUnc("C:\\local\\a.exr") == "C:\\local\\a.exr");
-        CHECK(netpath::toUnc("\\\\server\\share\\a.exr") == "\\\\server\\share\\a.exr");
-        CHECK(netpath::toUnc("/mnt/shots/a.exr") == "/mnt/shots/a.exr");
-        CHECK(netpath::toUnc("Sx:/no") == "Sx:/no");
-        auto c = comp(json::array({{{"name", "R"}, {"type", "Read"}, {"params", {{"file", "S:\\shots\\a.%04d.exr"}}}},
-                                   {{"name", "W"}, {"type", "Write"}, {"inputs", {"R"}}, {"params", {{"file", "C:\\out\\b.exr"}}}}}));
-        c->project.projectDir = "S:\\proj";
-        CHECK(netpath::convertComp(*c) == 2);
-        CHECK(c->find("R")->params.str("file") == "\\\\server\\share\\shots\\a.%04d.exr");
-        CHECK(c->find("W")->params.str("file") == "C:\\out\\b.exr");
-        CHECK(c->project.projectDir == "\\\\server\\share\\proj");
-        netpath::enabled() = false;
-        CHECK(netpath::maybeUnc("S:\\a") == "S:\\a");
-        netpath::enabled() = true;
-        CHECK(netpath::maybeUnc("S:\\a") == "\\\\server\\share\\a");
-        netpath::resolver() = saved;
+    test("Windows drive-letter and UNC paths stay absolute", [] {
         // a UNC path is a full path: never put under the project folder (MinGW's filesystem says it isn't absolute)
         {
             auto c = comp(json::array());
@@ -11000,6 +11001,12 @@ Connections:  {
               std::filesystem::path("/shows/tgu/TGU_001_0069/comp") / "TGU_001_0069_comp_CAD_v006.####.exr");
         Node* w = c->addNode("Write", "Write1", {{"file", f}});
         w->init();
+        w->params.data["file"] = ".MOV";
+        w->paramsChanged();
+        CHECK(w->params.str("file_type") == "mov");
+        w->params.data["file"] = f;
+        w->paramsChanged();
+        CHECK(w->params.str("file_type") == "exr");
         // picking another file type keeps the comp's name, swaps the extension
         w->params.data["file_type"] = "dpx";
         w->paramsChanged();

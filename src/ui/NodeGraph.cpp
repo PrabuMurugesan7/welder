@@ -21,7 +21,6 @@
 #include "Panels.h"
 #include "PreferenceSettings.h"
 #include <sstream>
-#include "core/NetPath.h"
 #include "nodes/NodeUtils.h"
 #include "nodes/GeoExchange.h"
 #include "nodes/Keyer.h"
@@ -893,10 +892,8 @@ bool graphTestPipe(App& app, UiState& ui, int frame) {
     return true;
 }
 
-static void graphImportFiles(App& app, UiState& ui, const std::vector<std::string>& paths0,
+static void graphImportFiles(App& app, UiState& ui, const std::vector<std::string>& paths,
                              ImVec2 screenPos, bool pasted) {
-    std::vector<std::string> paths;
-    for (auto& p : paths0) paths.push_back(netpath::maybeUnc(p));  // mapped drives: their network path
     for (auto& p : paths) crash::crumb((pasted ? "pasted " : "dropped ") + p);
     namespace fs = std::filesystem;
     GraphState& g = ui.graph;

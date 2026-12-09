@@ -392,7 +392,6 @@ void App::loadSettings() {
             nav3d = j.value("nav_3d", nav3d);
             up3d = j.value("up_3d", up3d);
             autoProxy = j.value("viewer_auto_proxy", autoProxy);
-            uncPaths = j.value("unc_paths", uncPaths);
             autosaveSecs = j.value("autosave_seconds", autosaveSecs);
             rotoShowPoints = j.value("roto_show_points", rotoShowPoints);
             floatNewPanels = j.value("float_new_panels", floatNewPanels);
@@ -412,7 +411,6 @@ void App::loadSettings() {
             if (j.contains("recent_files") && j["recent_files"].is_array())
                 for (auto& r : j["recent_files"])
                     if (r.is_string() && recentFiles.size() < kMaxRecent) recentFiles.push_back(r.get<std::string>());
-            netpath::enabled() = uncPaths;
             // "use_gpu": the release builds up to 0.2.0 had no GPU code and saved "gpu" as false (#46)
             gpu::setEnabled(j.value("use_gpu", true));
             checkUpdates = j.value("check_for_updates", checkUpdates);
@@ -476,7 +474,6 @@ void App::saveSettings() {
     j["nav_3d"] = nav3d;
     j["up_3d"] = up3d;
     j["viewer_auto_proxy"] = autoProxy;
-    j["unc_paths"] = uncPaths;
     j["autosave_seconds"] = autosaveSecs;
     j["roto_show_points"] = rotoShowPoints;
     j["float_new_panels"] = floatNewPanels;
@@ -527,7 +524,7 @@ json App::preferenceSnapshot() const {
     p["ui_scale"]=uiScaleSetting;p["scale_mode"]=uiScaleSetting>0?"manual":"auto";
     p["python_interpreter"]=pythonInterpreter;p["python_run_init"]=runInitScript;
     p["mcp_enabled"]=mcpEnabled;p["mcp_port"]=mcpPort;p["mcp_remote"]=mcpAllowRemote;
-    p["gpu_enabled"]=gpu::enabled();p["check_updates"]=checkUpdates;p["unc_paths"]=uncPaths;
+    p["gpu_enabled"]=gpu::enabled();p["check_updates"]=checkUpdates;
     p["ask_match_project"]=askMatchProject;p["right_angle_pipes"]=rightAnglePipes;p["alt_drag_cuts"]=altDragCuts;
     p["middle_drag_zooms"]=middleDragZooms;p["roto_show_points"]=rotoShowPoints;return p;
 }
@@ -538,7 +535,7 @@ void App::applyPreferences(const json& values) {
     themeName=p["theme"];themeChosen=true;uiScaleSetting=p["scale_mode"]=="manual"?std::clamp(p["ui_scale"].get<float>(),.5f,3.f):0;
     pythonInterpreter=p["python_interpreter"];runInitScript=p["python_run_init"];
     mcpEnabled=p["mcp_enabled"];mcpPort=p["mcp_port"];mcpAllowRemote=p["mcp_remote"];
-    checkUpdates=p["check_updates"];uncPaths=p["unc_paths"];netpath::enabled()=uncPaths;
+    checkUpdates=p["check_updates"];
     askMatchProject=p["ask_match_project"];rightAnglePipes=p["right_angle_pipes"];altDragCuts=p["alt_drag_cuts"];middleDragZooms=p["middle_drag_zooms"];
     rotoShowPoints=p["roto_show_points"];
     gpu::setEnabled(p["gpu_enabled"].get<bool>()&&p["input_gpu"].get<bool>());

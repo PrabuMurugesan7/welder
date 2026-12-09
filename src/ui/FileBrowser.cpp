@@ -21,7 +21,6 @@
 #include "GL.h"
 #include "PanelKit.h"
 #include "Panels.h"
-#include "core/NetPath.h"
 #include "imgui_internal.h"
 #include "io/ImageIO.h"
 #include "io/MovieIO.h"
@@ -999,8 +998,8 @@ void drawFileDialog(App& app, UiState& ui) {
                 if(prefs::runtime().value("frame_number_style",std::string("Hashes (#)"))=="Printf (%04d)") {
                     size_t a=p.find('#');if(a!=std::string::npos){size_t b=p.find_first_not_of('#',a);if(b==std::string::npos)b=p.size();p.replace(a,b-a,"%0"+std::to_string(b-a)+"d");}
                 }
-                cb(netpath::maybeUnc(p));
-            }  // S:\... -> \\server\share\... (the preference)
+                cb(p);
+            }
     };
     if (next && !gB.selected.empty()) {
         std::vector<std::string> ps(gB.selected.begin(), gB.selected.end());

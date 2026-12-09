@@ -251,7 +251,6 @@ public:
     std::string themeName = "graphite";  // the setting: Preferences > Appearance (ui/Theme.cpp)
     bool themeChosen = false;            // picked in Preferences (only then is it saved, so the default can change)
     float uiScaleSetting = 0;            // the setting: Preferences > Appearance > UI scale (0 = automatic); applied at start
-    bool uncPaths = true;         // the setting: mapped drive paths (S:\\...) become \\\\server\\share\\... (core/NetPath.h)
     bool askMatchProject = true;  // the setting: offer to match the project to a new script's first Read
     bool rightAnglePipes = false; // the setting: node graph pipes drawn with square corners
     bool altDragCuts = true;      // the setting: Alt+drag in the node graph cuts pipes (off: it pans)

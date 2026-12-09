@@ -399,6 +399,21 @@ Blur {
         self.assertEqual(n["T"]["params"]["rotate"]["keys"], [[1.0, 0.0], [10.0, 90.0]])
         self.assertFalse(any("expression" in w["message"] for w in report["warnings"]))
 
+    def test_numeric_tcl_expressions_and_nested_commands(self):
+        _, report, nodes = convert("""
+Grade { inputs 0 white 3 name G }
+Blur { size {{[expr {pow2([value G.white]) + $G.white + [frame]}]}} name B }
+Blur { size {{[if {$frame > 2} {expr {[value B.size]}} else {expr {0}}]}} name Conditional }
+Blur { size {{[expr {1 + [python unsupported()]}]}} name Unsupported }
+""")
+        self.assertEqual(nodes["B"]["params"]["size"],
+                         {"expr": "[expr {pow2([value G.gain]) + $G.gain + [frame]}]"})
+        self.assertEqual(nodes["Conditional"]["params"]["size"],
+                         {"expr": "[if {$frame > 2} {expr {[value B.size]}} else {expr {0}}]"})
+        self.assertNotIn("size", nodes["Unsupported"]["params"])
+        self.assertTrue(any(w["node"] == "Unsupported" and "expression" in w["message"]
+                            for w in report["warnings"]))
+
     def test_tcl_expression_warns_and_keeps_default(self):
         _, report, n = convert('Constant { inputs 0 name C }\nBlur { size {{"[python thisNode().width()]"}} name B }\n')
         self.assertNotIn("size", n["B"]["params"])

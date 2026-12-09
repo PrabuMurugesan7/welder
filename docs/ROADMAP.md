@@ -66,5 +66,5 @@
 - [x] Deep compositing, part 3: ScanlineRender as a deep source (every surface per pixel), DeepSample, DeepToPoints in the 3D viewer, deep samples from Python (`deep_samples`) and MCP (`sample_deep`)
 - [x] Deep compositing, part 4: flatten and DeepMerge on the GPU (CPU fallback), deep-aware ZDefocus, deep samples under the viewer cursor
 - [ ] OFX: overlays/interacts, parametric params, 8/16-bit plugins
-- [ ] .nk importer: more nodes, TCL beyond [frame] / [value]; pixel-diff test suite against the original renders
+- [ ] .nk importer: more nodes, broader Tcl compatibility (numeric [expr] and [if] supported; string, path and metadata substitutions remain); pixel-diff test suite against the original renders
 - [ ] Windows/macOS builds and CI

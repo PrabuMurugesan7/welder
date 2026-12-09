@@ -228,6 +228,32 @@ class GeoExchange(unittest.TestCase):
                     energy = next(v for k, v in got["energy"].items() if k.startswith("Key"))
                     self.assertAlmostEqual(energy, 3 * 4 * 3.141592653589793 ** 2, delta=0.01)
 
+    def test_legacy_hdf5(self):
+        converter = os.path.join(os.path.dirname(WELDER), "alembic-tools", "abcconvert.exe")
+        if not os.path.isfile(converter):
+            self.skipTest("HDF5-enabled abcconvert was not staged")
+        source = os.path.join(self.out, "scene.abc")
+        legacy = os.path.join(self.out, "legacy.abc")
+        subprocess.run([converter, "-toHDF", source, legacy], check=True)
+        with open(legacy, "rb") as archive:
+            self.assertEqual(archive.read(4), b"\x89HDF")
+        scene = scene_comp(self.out)
+        read = next(node for node in scene["nodes"] if node["name"] == "Read_abc")
+        read["params"]["file"] = legacy
+        script = os.path.join(self.tmp, "legacy.weld")
+        with open(script, "w") as stream:
+            json.dump(scene, stream)
+        cache = os.path.join(self.tmp, "legacy-cache")
+        result = run([WELDER, "node", script, "Render_abc", "-o", legacy + ".exr"],
+                     env=dict(self.env, STRATA_CACHE_DIR=cache), timeout=180)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        indices = glob.glob(os.path.join(cache, "geo-import", "*", "index.json"))
+        self.assertEqual(len(indices), 1)
+        with open(indices[0]) as stream:
+            index = json.load(stream)
+        self.assertGreater(index["triangles"], 0)
+        self.assertTrue(index["cameras"])
+
     def test_read_back(self):
         self.assertEqual(self.export_code, 0, self.export_log)
         r = run([WELDER, "render", self.weld, "-f", "1-5", "-w", "W_back_abc,W_back_usda,W_back_fbx"], env=self.env, timeout=1200)

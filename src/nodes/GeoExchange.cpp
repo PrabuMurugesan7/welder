@@ -16,6 +16,7 @@
 #include "../core/CacheDir.h"
 #include "../core/Comp.h"
 #include "../core/Engine.h"
+#include "../core/Platform.h"
 #include "../core/Process.h"
 #include "../io/ExrIO.h"
 #include "BlenderNode.h"
@@ -210,7 +211,23 @@ std::shared_ptr<geo::Mesh> readMesh(const std::string& path, std::string* err) {
     return m;
 }
 
-// ================================================================= reading through Blender
+bool cacheNativeFrame(Imported& result, const geo::Mesh& mesh, int frame, int objects) {
+    if (mesh.triangles() > INT32_MAX) return false;
+    result.objects = std::max(result.objects, objects);
+    result.triangles = std::max(result.triangles, (int)mesh.triangles());
+    std::string filename;
+    if (mesh.triangles()) {
+        const auto file = u8(writeMesh(mesh, result.dir));
+        std::error_code error;
+        if (!fs::is_regular_file(file, error)) return false;
+        filename = str(file.filename());
+    }
+    if (result.frames.empty() || filename != result.frames.rbegin()->second)
+        result.frames.emplace(frame, std::move(filename));
+    return true;
+}
+
+// ================================================================= reading geometry
 const char* importScript() { return kStrataGeoImportScript; }
 
 bool viaBlender(const std::string& path) {
@@ -239,6 +256,23 @@ fs::path importDir(const std::string& key) {
 
 }  // namespace
 
+#ifdef STRATA_HAVE_ASSIMP
+std::shared_ptr<Imported> importStaticGltf(const std::string& path, const std::string& dir);
+bool exportStaticFbx(const json& job, const std::string& part, std::string* error);
+#endif
+
+#ifdef STRATA_HAVE_ALEMBIC
+std::shared_ptr<Imported> importAlembic(const std::string& path, const std::string& dir);
+bool exportAlembic(const json& job, const std::string& part, std::string* error);
+#endif
+
+#ifdef STRATA_HAVE_OPENUSD
+std::shared_ptr<Imported> importUsdGeometry(const std::string& path, const std::string& dir);
+bool exportUsdGeometry(const json& job, const std::string& part, std::string* error);
+#endif
+
+std::shared_ptr<Imported> importFbxGeometry(const std::string& path, const std::string& dir);
+
 std::shared_ptr<const Imported> import(const std::string& path, std::string* err) {
     std::error_code ec;
     if (!fs::is_regular_file(u8(path), ec)) {
@@ -255,6 +289,27 @@ std::shared_ptr<const Imported> import(const std::string& path, std::string* err
     std::lock_guard<std::mutex> run(gRunM);  // one reading at a time
     if (auto im = cached()) return im;
     const fs::path dir = importDir(key), index = dir / "index.json";
+    const auto extension = lower(u8(path).extension().string());
+    std::shared_ptr<Imported> native;
+#ifdef STRATA_HAVE_ASSIMP
+    if (extension == ".gltf" || extension == ".glb")
+        native = importStaticGltf(path, str(dir / "assimp"));
+#endif
+#ifdef STRATA_HAVE_ALEMBIC
+    if (extension == ".abc")
+        native = importAlembic(path, str(dir / "alembic"));
+#endif
+#ifdef STRATA_HAVE_OPENUSD
+    if (extension == ".usd" || extension == ".usda" || extension == ".usdc" || extension == ".usdz")
+        native = importUsdGeometry(path, str(dir / "usd"));
+#endif
+    if (extension == ".fbx")
+        native = importFbxGeometry(path, str(dir / "ufbx"));
+    if (native) {
+        std::lock_guard<std::mutex> lock(gImportsM);
+        gImports[path] = {key, native};
+        return native;
+    }
     if (!fs::exists(index, ec)) {
         const std::string exe = blender::findBlender("");
         if (exe.empty()) {
@@ -264,7 +319,8 @@ std::shared_ptr<const Imported> import(const std::string& path, std::string* err
         fs::create_directories(dir, ec);
         const fs::path script = dir / "strata_geo_import.py";
         std::ofstream(script, std::ios::binary) << kStrataGeoImportScript;
-        if (!runBlender(exe, {"-b", "--factory-startup", "-noaudio", "--python-exit-code", "1", "-P", str(script), "--", path, str(dir)},
+        if (!runBlender(exe, {"-b", "--factory-startup", "-noaudio", "--python-exit-code", "1", "-P", str(script), "--", path, str(dir),
+                              str(platform::executableDir() / "alembic-tools" / "abcconvert.exe")},
                         dir / "blender.log", 1800, err))
             return nullptr;
     }
@@ -440,8 +496,19 @@ public:
         ext_ = lower(fs::path(u8(out_)).extension().string());
         static const std::set<std::string> ok = {".abc", ".usd", ".usda", ".usdc", ".usdz", ".fbx", ".blend"};
         if (!ok.count(ext_)) throw RenderError(name + ": WriteGeo writes .abc, .usd, .usda, .usdc, .usdz, .fbx and .blend files, not " + out_);
-        exe_ = blender::findBlender(params.str("blender", ""));
-        if (exe_.empty()) throw RenderError(name + ": " + noBlender("WriteGeo"));
+#ifdef STRATA_HAVE_ALEMBIC
+        if (ext_ != ".abc")
+#endif
+        {
+            exe_ = blender::findBlender(params.str("blender", ""));
+#ifdef STRATA_HAVE_ASSIMP
+            if (ext_ != ".fbx")
+#endif
+#ifdef STRATA_HAVE_OPENUSD
+            if (ext_ != ".usd" && ext_ != ".usda" && ext_ != ".usdc")
+#endif
+                if (exe_.empty()) throw RenderError(name + ": " + noBlender("WriteGeo"));
+        }
         dir_ = fs::path(u8(cacheDir("writegeo"))) / ("job_" + stamp());
         std::error_code ec;
         fs::create_directories(dir_, ec);
@@ -525,15 +592,50 @@ public:
             throw RenderError(name + ": " + status_);
         }
         const fs::path job = dir_ / "job.json", script = dir_ / "strata_bridge.py", log = dir_ / "blender.log";
-        std::ofstream(job) << j.dump(1);
-        std::ofstream(script, std::ios::binary) << blender::bridgeScript();
         fs::create_directories(fs::path(u8(out_)).parent_path(), ec);
-        const std::string exe = exe_, out = out_;
-        l.unlock();  // Blender may take a while: the panel can still read the status
+        const std::string exe = exe_, out = out_, ext = ext_;
+        l.unlock();  // The export may take a while: the panel can still read the status.
         std::string err;
-        const bool done = runBlender(exe, {"-b", "--factory-startup", "-noaudio", "--python-exit-code", "1", "-P", str(script), "--", str(job)},
-                                     log, 3600, &err) &&
-                          fs::exists(u8(out), ec);
+        bool done = false;
+        bool attemptedNative = false;
+        auto part = u8(out);
+        part.replace_extension("." + stamp() + ".part" + ext);
+#ifdef STRATA_HAVE_ALEMBIC
+        if (ext == ".abc") {
+            attemptedNative = true;
+            done = exportAlembic(j, str(part), &err);
+        }
+#endif
+#ifdef STRATA_HAVE_OPENUSD
+        if ((ext == ".usd" || ext == ".usda" || ext == ".usdc") && j["lights"].empty() &&
+            std::none_of(j["objects"].begin(), j["objects"].end(), [](const json& mesh) { return mesh.contains("texture"); })) {
+            attemptedNative = true;
+            done = exportUsdGeometry(j, str(part), &err);
+        }
+#endif
+#ifdef STRATA_HAVE_ASSIMP
+        if (ext == ".fbx" && j["first"] == j["last"] && !j["objects"].empty() &&
+            j["lights"].empty() && j["cameras"].empty() && j["empties"].empty() &&
+            std::none_of(j["objects"].begin(), j["objects"].end(), [](const json& mesh) { return mesh.contains("texture"); })) {
+            attemptedNative = true;
+            done = exportStaticFbx(j, str(part), &err);
+        }
+#endif
+        if (attemptedNative) {
+            if (done) {
+                fs::rename(part, u8(out), ec);
+                done = !ec;
+                if (!done) err = "Could not publish the geometry output: " + ec.message();
+            }
+            if (!done) fs::remove(part, ec);
+        } else if (exe.empty()) {
+            err = noBlender("Exporting this scene as " + ext);
+        } else {
+            std::ofstream(job) << j.dump(1);
+            std::ofstream(script, std::ios::binary) << blender::bridgeScript();
+            done = runBlender(exe, {"-b", "--factory-startup", "-noaudio", "--python-exit-code", "1", "-P", str(script), "--", str(job)},
+                              log, 3600, &err) && fs::exists(u8(out), ec);
+        }
         l.lock();
         if (!done) {
             status_ = "error: " + (err.empty() ? "Blender wrote nothing (log: " + str(log) + ")" : err);

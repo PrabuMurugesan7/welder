@@ -18,7 +18,7 @@
 //   Node.knob(f)       ... at frame f, e.g. Transform1.translate.x(frame - 1)
 //   this.knob, parent.knob (the enclosing group's knobs), root.first_frame,
 //   root.last_frame, root.fps, root.width, root.height
-//   [frame], [value Node.knob]   the two TCL forms common in scripts
+//   [frame], [value Node.knob], [expr {numeric expression}], and numeric [if ...]
 // Names resolve first among the nodes in the same group, then anywhere.
 // Nothing can touch files, run commands or loop: evaluation always terminates.
 #pragma once

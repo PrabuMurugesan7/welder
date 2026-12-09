@@ -22,6 +22,7 @@ float setLabelWidth(float width);  // scoped compact panels; returns the previou
 bool setReferenceFields(bool enabled);
 // A row's label, then the cursor on the field column.
 void rowLabel(const char* text, const char* tip = nullptr);
+void scriptingTooltip(const char* name, const char* access, const char* help = nullptr, const char* detail = nullptr);
 // The field column on a new row with no label.
 void skipLabel();
 

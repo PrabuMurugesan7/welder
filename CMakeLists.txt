@@ -156,6 +156,7 @@ add_library(strata_core STATIC
   src/nodes/Scene3D.cpp
   src/nodes/SceneImport.cpp
   src/nodes/GeoExchange.cpp
+  src/nodes/GeoImportFbx.cpp
   src/nodes/VanishCam.cpp
   third_party/ufbx/ufbx.c
   src/nodes/Scanline.cpp
@@ -288,6 +289,40 @@ ${GPU_LIST}    };
 else()
   target_sources(strata_core PRIVATE src/gpu/GpuStub.cpp)
   message(STATUS "GPU compute: off (no glslangValidator)")
+endif()
+
+# Optional native geometry readers. The SDK's CMake package supplies its headers and library.
+option(STRATA_ASSIMP "Native glTF import via Assimp" OFF)
+if(STRATA_ASSIMP)
+  find_package(assimp CONFIG REQUIRED)
+  target_sources(strata_core PRIVATE src/nodes/GeoImportAssimp.cpp)
+  target_link_libraries(strata_core PRIVATE assimp::assimp)
+  target_compile_definitions(strata_core PRIVATE STRATA_HAVE_ASSIMP=1)
+endif()
+
+option(STRATA_ALEMBIC "Native Alembic geometry exchange" ON)
+if(STRATA_ALEMBIC)
+  target_sources(strata_core PRIVATE src/nodes/GeoImportAlembic.cpp)
+  set_property(SOURCE src/nodes/GeoExchange.cpp APPEND PROPERTY COMPILE_DEFINITIONS STRATA_HAVE_ALEMBIC=1)
+  if(MSVC)
+    find_program(STRATA_ABCCONVERT abcconvert HINTS "${Alembic_DIR}/../../tools/alembic")
+    if(STRATA_ABCCONVERT)
+      get_filename_component(_msvc_bin "${CMAKE_LINKER}" DIRECTORY)
+      add_custom_command(TARGET strata_core POST_BUILD
+        COMMAND ${CMAKE_COMMAND} "-DPROGRAM=${STRATA_ABCCONVERT}"
+          "-DDEST=$<TARGET_FILE_DIR:strata_core>/alembic-tools" "-DDUMPBIN=${_msvc_bin}/dumpbin.exe"
+          -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/stage_ocio_windows.cmake"
+        VERBATIM)
+    endif()
+  endif()
+endif()
+
+option(STRATA_OPENUSD "Native USD import" OFF)
+if(STRATA_OPENUSD)
+  find_package(pxr CONFIG REQUIRED)
+  target_sources(strata_core PRIVATE src/nodes/GeoImportUsd.cpp)
+  target_link_libraries(strata_core PRIVATE usdGeom usdLux)
+  set_property(SOURCE src/nodes/GeoExchange.cpp APPEND PROPERTY COMPILE_DEFINITIONS STRATA_HAVE_OPENUSD=1)
 endif()
 
 # ---------------------------------------------------------------- OpenColorIO (colour management)
@@ -512,6 +547,9 @@ add_test(NAME blur COMMAND welder_blur_tests)
 add_executable(welder_tests tests/engine_tests.cpp)
 target_include_directories(welder_tests PRIVATE tests)
 target_link_libraries(welder_tests PRIVATE strata_core)
+if(MSVC)
+  target_compile_options(welder_tests PRIVATE /bigobj)
+endif()
 add_dependencies(welder_tests welder)  # frame-server path-mapping regression uses the real CLI worker
 add_test(NAME engine COMMAND welder_tests)
 add_executable(welder_exr_tests tests/exr_tests.cpp)

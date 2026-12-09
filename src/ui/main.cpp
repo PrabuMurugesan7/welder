@@ -248,7 +248,7 @@ void buildLayout(ImGuiID dock, ImVec2 size) {
     ImGui::DockBuilderFinish(dock);
 }
 
-const char* const kPanelNames[] = {"Nodes", "Viewer", "Timeline", "Node Graph", "Properties", "Messages", "Curve Editor", "Dope Sheet", "Background Renders", "Scene Graph"};
+const char* const kPanelNames[] = {"Nodes", "Viewer", "Timeline", "Node Graph", "Properties", "Messages", "Curve Editor", "Dope Sheet", "Background Renders", "Scene Graph", "Script Editor"};
 
 class PaneMenu {
 public:
@@ -298,7 +298,8 @@ public:
         }
         case Kind::Close:
             for (const std::string& name : action.tabs)
-                if (!emptyPanes.erase(name)) ui.closedPanels.insert(name);
+                if (name == "Script Editor") ui.showScriptEditor = false;
+                else if (!emptyPanes.erase(name)) ui.closedPanels.insert(name);
             break;
         case Kind::Solo:
             ui.maximized = action.tab;
@@ -307,7 +308,9 @@ public:
         case Kind::Open:
             if (action.tab == "Messages") showMessagePanel();
             ui.closedPanels.erase(action.tab);
-            if (action.replaceEmpty) ImGui::DockBuilderDockWindow(action.tab.c_str(), node->ID);
+            if (action.tab == "Script Editor") ui.openScriptEditor();
+            if (action.replaceEmpty || action.tab == "Script Editor")
+                ImGui::DockBuilderDockWindow(action.tab.c_str(), node->ID);
             ui.focusPanel = action.tab;
             break;
         case Kind::None:
@@ -1058,7 +1061,8 @@ int main(int argc, char** argv) {
             static const PanelFn kPanels[] = {{"Nodes", drawToolbar},       {"Viewer", drawViewer},
                                               {"Timeline", drawTimeline},   {"Node Graph", drawNodeGraph},
                                               {"Properties", drawProperties}, {"Background Renders", drawBackgroundRenders}, {"Scene Graph", drawSceneGraph}, {"Messages", drawMessages},
-                                              {"Curve Editor", drawCurveEditor}, {"Dope Sheet", drawDopeSheet}};
+                                              {"Curve Editor", drawCurveEditor}, {"Dope Sheet", drawDopeSheet},
+                                              {"Script Editor", drawScriptEditor}};
             static std::string lastMax;
             static std::vector<std::string> shownTabs;  // the tab each dock area showed before maximizing
             static std::string focusedPanel;            // and the panel that had keyboard focus
@@ -1105,6 +1109,10 @@ int main(int argc, char** argv) {
             const bool viewerMax = ui.maximized == "Viewer" && !ui.cinema && !ui.soloTab && !ui.closedPanels.count("Timeline") && !elsewhere.count("Timeline");  // (cinema: no timeline)
             const float tlH = viewerMax ? std::min(timelineHeight() + ImGui::GetFrameHeight(), areaSize.y * 0.5f) : 0.0f;  // (+ its title bar)
             for (auto& p : kPanels) {
+                if (std::strcmp(p.name, "Script Editor") == 0 && !ui.showScriptEditor) {
+                    drawScriptEditor(app, ui);  // Flush the scratch buffer after closing the panel.
+                    continue;
+                }
                 if(std::string(p.name)=="Messages" && !messagePanelVisible())continue;
                 const bool viewer = std::strcmp(p.name, "Viewer") == 0;
                 if (!viewer && ui.closedPanels.count(p.name)) continue;
@@ -1123,7 +1131,8 @@ int main(int argc, char** argv) {
                 p.fn(app, ui);
                 mark(p.name);
             }
-            if (!ui.maximized.empty() && ui.closedPanels.count(ui.maximized)) ui.maximized.clear();
+            if (ui.closedPanels.count(ui.maximized) || (ui.maximized == "Script Editor" && !ui.showScriptEditor))
+                ui.maximized.clear();
             if (reselect > 0) {
                 // Panels coming back each take focus as they reappear, so the last one drawn
                 // (the Dope Sheet) would win its dock area: focus the ones that were showing
@@ -2707,7 +2716,7 @@ int main(int argc, char** argv) {
         static bool buttonPressed = false;  // WELDER_TEST_PRESS_BUTTON=<node>:<label>, once the script is done
         if (!opt.runScript.empty() && !scriptStarted && callbacksReady) {
             scriptStarted = true;
-            ui.showScriptEditor = true;
+            ui.openScriptEditor();
             if (!ui::ScriptRunner::instance().runFile(app, opt.runScript) && opt.quitAfterScript) {
                 std::printf("SCRIPT could not start\n%s", ui::ScriptRunner::instance().output().c_str());
                 ui.requestQuit = true;

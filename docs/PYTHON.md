@@ -17,6 +17,17 @@ Welder's own. The script's exit code is `welder python`'s.
 Which Python runs the script: `--python <exe>`, else `$WELDER_PYTHON`, else the Python shipped
 beside Welder (Windows), else `python3` / `python` from `PATH`.
 
+## Windows builder package
+
+Build Welder.bat bundles a relocatable Windows x64 Python with requests and PySide6
+into both the build folder and dist/Welder. The first build downloads the runtime and
+wheels using the build machine's Python and pip. Subsequent builds reuse the verified
+bundle while the package requirements stay the same.
+
+Copy the whole dist/Welder folder to use it offline. Welder detects the bundled
+interpreter automatically when no interpreter override is set. The PySide6 tools
+open their own windows and can still use the welder module to control the editor.
+
 ## A first script
 
 ```python
@@ -52,6 +63,37 @@ and colours, strings for files and choices.
 * **Which Python**: Edit › Preferences › Python (a venv's python works), else `$WELDER_PYTHON`,
   else the one that comes with Welder, else `python3` from `PATH`.
 * `welder_ui shot.weld --run-script setup.py` runs a script once the comp is open.
+
+## Custom menus
+
+Create menus from the Script Editor, a menu command, or `init.py`. Startup registration
+makes your tools available every time Welder opens. To try it immediately, run this in
+the Script Editor:
+
+```python
+import welder
+
+tools = welder.menu("PFxTools")
+shot = tools.add_menu("Shot")
+shot.add_command(
+    "Set Frame Range",
+    "import welder\nwelder.comp().frame_range = (1001, 1100)",
+)
+welder.menu("Edit").add_command(
+    "Print Frame Range",
+    "import welder\nprint(welder.comp().frame_range)",
+)
+```
+
+Use `welder.menu("PFxTools/Shot")` to address the submenu by path. Use
+`tools.find_item("Shot/Set Frame Range")` to look up a command, or
+`tools.remove_item("Shot/Set Frame Range")` to remove it. Registering an existing
+command label again updates its Python source.
+
+Menu commands run as separate scripts when clicked, with output in the Script Editor.
+Pass Python source as a string. You can append custom items to built-in main menus.
+Menus registered in the Script Editor last for the current Welder session. Restarting
+`init.py` refreshes the items it registered.
 
 ## Callbacks
 

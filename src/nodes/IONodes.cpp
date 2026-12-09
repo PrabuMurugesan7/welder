@@ -803,13 +803,15 @@ public:
         ReadNode::paramsChanged();
         std::string f = params.str("file"), t = params.str("file_type", "");
         auto dot = f.rfind('.');
+        const auto separator = f.find_last_of("/\\");
+        if (separator != std::string::npos && dot < separator) dot = std::string::npos;
         std::string ext = dot == std::string::npos ? "" : f.substr(dot + 1);
         for (auto& ch : ext) ch = (char)std::tolower((unsigned char)ch);
         if (!t.empty() && t != lastType_ && !f.empty()) {
             std::string want = t == "jpeg" ? "jpg" : t == "targa" ? "tga" : t == "tiff" ? "tif" : t;
             if (!(t=="mov" && movie::isMoviePath(f)) && ext != want && !(t == "tiff" && ext == "tiff") && !(t == "jpeg" && ext == "jpeg"))
                 params.data["file"] = (dot == std::string::npos ? f : f.substr(0, dot)) + "." + want;
-        } else if (f != lastFile_ && !ext.empty() && params.has("file_type")) {
+        } else if (f != lastFile_ && !ext.empty()) {
             std::string ty = ext == "jpg" ? "jpeg" : ext == "tga" ? "targa" : ext == "tif" ? "tiff" : ext;
             params.data["file_type"] = ty;
         }

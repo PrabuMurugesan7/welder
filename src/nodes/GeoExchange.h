@@ -51,6 +51,8 @@ struct Imported {
     json cameras = json::array(), lights = json::array();
     bool animated() const { return frames.size() > 1; }
 };
+// Cache one native import frame. Importers call this in increasing frame order.
+bool cacheNativeFrame(Imported& result, const geo::Mesh& mesh, int frame, int objects);
 // The file read through Blender, from the cache when it has it (keyed by the file's path, size and
 // time). Runs Blender (waiting for it) the first time. Null with *err when it can't.
 std::shared_ptr<const Imported> import(const std::string& path, std::string* err);

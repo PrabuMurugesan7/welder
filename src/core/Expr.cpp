@@ -99,7 +99,7 @@ std::vector<Tok> lex(const std::string& src) {
                 break;
             }
         if (done) continue;
-        if (std::string("+-*/%()<>!?:,.[]").find(c) != std::string::npos) {
+        if (std::string("+-*/%()<>!?:,.[]{}").find(c) != std::string::npos) {
             out.push_back({Tok::Op, std::string(1, c), 0});
             ++i;
             continue;
@@ -116,10 +116,12 @@ const std::map<std::string, int>& functions() {  // name -> argument count (-1: 
         {"sin", 1},   {"cos", 1},    {"tan", 1},    {"asin", 1},     {"acos", 1},      {"atan", 1},  {"atan2", 2},
         {"sinh", 1},  {"cosh", 1},   {"tanh", 1},   {"exp", 1},      {"log", 1},       {"log10", 1}, {"sqrt", 1},
         {"pow", 2},   {"abs", 1},    {"fabs", 1},   {"floor", 1},    {"ceil", 1},      {"int", 1},   {"trunc", 1},
-        {"round", 1}, {"rint", 1},   {"min", -1},   {"max", -1},     {"clamp", -1},    {"lerp", 3},  {"mix", 3},
+        {"round", 1}, {"rint", 1},   {"min", -1},   {"max", -1},     {"clamp", -1},    {"lerp", -1},  {"mix", 3},
         {"smoothstep", 3}, {"step", 2}, {"fmod", 2}, {"hypot", 2},   {"degrees", 1},   {"radians", 1},
         {"sign", 1},  {"random", -1}, {"noise", -1}, {"fBm", -1},    {"turbulence", -1}, {"curve", -1},
-        {"exponent", 1}, {"mantissa", 1}, {"ldexp", 2},
+        {"exponent", 1}, {"mantissa", 1}, {"ldexp", 2}, {"logb", 1}, {"pow2", 1},
+        {"equal", -1}, {"inrange", -1}, {"copysign", 2}, {"signbit", 1},
+        {"isfinite", 1}, {"isnormal", 1}, {"isnan", 1}, {"isinf", 1},
     };
     return f;
 }
@@ -270,8 +272,17 @@ struct Parser {
                     throw ExprError(id + "() takes " + std::to_string(want) + " argument" + (want == 1 ? "" : "s"));
                 if ((id == "min" || id == "max") && n->kids.empty()) throw ExprError(id + "() needs arguments");
                 if (id == "clamp" && n->kids.size() != 1 && n->kids.size() != 3) throw ExprError("clamp() takes 1 or 3 arguments");
+                if (id == "lerp" && n->kids.size() != 3 && n->kids.size() != 5)
+                    throw ExprError("lerp() takes 3 or 5 arguments");
+                if (id == "equal" && n->kids.size() < 2)
+                    throw ExprError("equal() needs a value and at least one test");
+                if (id == "inrange" && (n->kids.size() < 3 || n->kids.size() % 2 == 0))
+                    throw ExprError("inrange() needs a value and one or more pairs of endpoints");
                 return n;
             }
+            if ((id == "frame" || id == "t" || (id == "x" && !vars) ||
+                 id == "pi" || id == "PI" || id == "true" || id == "false") && eat("("))
+                need(")");
             if (vars && !isOp(".") && !isOp("(")) {
                 auto it = std::find(vars->begin(), vars->end(), id);
                 if (it != vars->end()) {
@@ -311,14 +322,49 @@ struct Parser {
         }
         throw ExprError("expected a value" + where());
     }
-    // [frame], [value Node.knob], [expr {..}] is not TCL here: just the two common forms
+    bool eatWord(const char* word) {
+        if (peek().t != Tok::Id || peek().s != word) return false;
+        ++p;
+        return true;
+    }
+    AstP bracedExpression() {
+        need("{");
+        AstP result = expr();
+        need("}");
+        return result;
+    }
+    AstP numericIfBody() {
+        need("{");
+        if (!eatWord("expr")) throw ExprError("numeric Tcl if bodies must contain expr {...}");
+        AstP result = bracedExpression();
+        need("}");
+        return result;
+    }
+    AstP numericIf() {
+        AstP condition = bracedExpression();
+        eatWord("then");
+        AstP selected = numericIfBody();
+        AstP other;
+        if (eatWord("elseif")) {
+            other = numericIf();
+        } else {
+            eatWord("else");
+            other = numericIfBody();
+        }
+        auto result = mk(Ast::Ternary);
+        result->kids = {condition, selected, other};
+        return result;
+    }
+    // Parse the numeric forms directly into the expression tree.
     AstP tcl() {
         const Tok& k = peek();
-        if (k.t != Tok::Id) throw ExprError("only [frame] and [value Node.knob] are supported in [ ]");
+        if (k.t != Tok::Id) throw ExprError("expected a numeric Tcl command: frame, value, expr, or if");
         std::string cmd = k.s;
         ++p;
         AstP r;
         if (cmd == "frame") r = mk(Ast::Frame);
+        else if (cmd == "expr") r = bracedExpression();
+        else if (cmd == "if") r = numericIf();
         else if (cmd == "value") {
             const Tok& q = peek();
             if (q.t != Tok::Id) throw ExprError("[value] needs a knob");
@@ -327,7 +373,7 @@ struct Parser {
             rr->path = path(q.s);
             r = rr;
         } else
-            throw ExprError("[" + cmd + " ...] is a TCL command Welder doesn't run (only [frame] and [value ...])");
+            throw ExprError("[" + cmd + " ...] is a TCL command Welder doesn't run (supported: frame, value, numeric expr and if)");
         need("]");
         return r;
     }
@@ -588,6 +634,19 @@ double applyFn(const std::string& f, const std::vector<double>& v, double frame)
     if (f == "log10") return std::log10(v[0]);
     if (f == "sqrt") return std::sqrt(v[0]);
     if (f == "pow") return std::pow(v[0], v[1]);
+    if (f == "pow2") return v[0] * v[0];
+    if (f == "equal") return std::find(v.begin() + 1, v.end(), v[0]) != v.end();
+    if (f == "inrange") {
+        for (size_t i = 1; i < v.size(); i += 2)
+            if (v[0] >= v[i] && v[0] <= v[i + 1]) return 1;
+        return 0;
+    }
+    if (f == "isfinite") return std::isfinite(v[0]);
+    if (f == "isnormal") return std::isnormal(v[0]);
+    if (f == "isnan") return std::isnan(v[0]);
+    if (f == "isinf") return std::isinf(v[0]);
+    if (f == "signbit") return std::signbit(v[0]);
+    if (f == "copysign") return std::copysign(v[0], v[1]);
     if (f == "abs" || f == "fabs") return std::fabs(v[0]);
     if (f == "floor") return std::floor(v[0]);
     if (f == "ceil") return std::ceil(v[0]);
@@ -597,6 +656,8 @@ double applyFn(const std::string& f, const std::vector<double>& v, double frame)
     if (f == "min") return *std::min_element(v.begin(), v.end());
     if (f == "max") return *std::max_element(v.begin(), v.end());
     if (f == "clamp") return v.size() == 1 ? std::clamp(v[0], 0.0, 1.0) : std::clamp(v[0], std::min(v[1], v[2]), std::max(v[1], v[2]));
+    if (f == "lerp" && v.size() == 5)
+        return v[1] + (v[3] - v[1]) * (v[4] - v[0]) / (v[2] - v[0]);
     if (f == "lerp" || f == "mix") return v[0] + (v[1] - v[0]) * v[2];
     if (f == "smoothstep") {
         double t = v[1] != v[0] ? std::clamp((v[2] - v[0]) / (v[1] - v[0]), 0.0, 1.0) : (v[2] >= v[1] ? 1.0 : 0.0);
@@ -608,7 +669,7 @@ double applyFn(const std::string& f, const std::vector<double>& v, double frame)
     if (f == "degrees") return v[0] * 180 / M_PI;
     if (f == "radians") return v[0] * M_PI / 180;
     if (f == "sign") return v[0] > 0 ? 1 : v[0] < 0 ? -1 : 0;
-    if (f == "exponent") {
+    if (f == "exponent" || f == "logb") {
         int e;
         std::frexp(v[0], &e);
         return e;

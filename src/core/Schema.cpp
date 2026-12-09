@@ -400,7 +400,7 @@ std::vector<NodeDef> build() {
                  "Analyses its input over a frame range (press Go!): average intensity (flicker), the auto-crop box, the exposure "
                  "difference to the first frame, the brightest and darkest pixel. Link other knobs to the curves it makes."});
     d.push_back({"Text", "Draw",
-                 withMask({Txt("message", "message", "[frame], [date], [time], [value Node.knob] and [metadata key] (the input's metadata) are filled in"), File("font", "font"),
+                 withMask({Txt("message", "message", "[frame], [date], [time], [value Node.knob], [metadata key], numeric [expr {...}] and [if ...] are filled in"), File("font", "font"),
                            F("size", "size", 100, 1, 1000), F("tracking", "tracking", 0, -0.5, 1), F("leading", "leading", 0, -1, 2),
                            Width(C("xjustify", "justify", "left", {"left", "center", "right"}), 90),
                            Same(Width(C("yjustify", "", "top", {"top", "center", "bottom", "baseline"}), 90), true),

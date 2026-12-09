@@ -82,13 +82,20 @@ protected:
 // ([metadata key]: the input's metadata at this frame, #99; [metadata] alone: every key = value).
 std::string expandMessage(const std::string& msg, double frame, const Node* owner) {
     std::string out;
-    std::regex re(R"(\[(frame|date|time|metadata(?:\s+[^\]\s]+)?|value\s+[A-Za-z0-9_.]+)(\s+[^\]]*)?\])");
-    auto it = std::sregex_iterator(msg.begin(), msg.end(), re);
+    static const std::regex command(R"(\[\s*(frame|date|time|metadata(?:\s+[^\]\s]+)?|value\s+[A-Za-z0-9_.]+|expr|if)(?=\s|\]))");
     size_t last = 0;
-    for (; it != std::sregex_iterator(); ++it) {
-        const auto& m = *it;
-        out += msg.substr(last, m.position() - last);
-        const std::string cmd = m[1].str();
+    std::smatch match;
+    while (std::regex_search(msg.cbegin() + last, msg.cend(), match, command)) {
+        const size_t start = last + match.position();
+        size_t end = start + match.length();
+        size_t depth = 1;
+        while (end < msg.size() && depth) {
+            if (msg[end] == '[') ++depth;
+            if (msg[end++] == ']') --depth;
+        }
+        if (depth) break;
+        out.append(msg, last, start - last);
+        const std::string cmd = match[1].str();
         char b[64];
         if (cmd == "frame") {
             std::snprintf(b, sizeof b, "%g", frame);
@@ -114,17 +121,15 @@ std::string expandMessage(const std::string& msg, double frame, const Node* owne
                 for (auto& [k, v] : md.items()) out += k + " = " + text(v) + "\n";
             } else out += md.contains(key) ? text(md[key]) : "?";
         } else {
-            std::string path = cmd.substr(cmd.find_first_of(" \t"));
-            path.erase(0, path.find_first_not_of(" \t"));
             std::string err;
-            const double v = expr::eval(path, frame, owner, nullptr, 0, &err);
+            const double v = expr::eval(msg.substr(start, end - start), frame, owner, nullptr, 0, &err);
             if (!err.empty()) out += "?";
             else {
                 std::snprintf(b, sizeof b, "%g", v);
                 out += b;
             }
         }
-        last = m.position() + m.length();
+        last = end;
     }
     out += msg.substr(last);
     return out;
