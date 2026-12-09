@@ -19,8 +19,10 @@ Report a Bug use this build's own repository (`WELDER_GITHUB_REPO`).
   Publish New Version, Make Local), in the editor, on the command line and on the farm.
 - **Cryptomatte**: viewer-only preview of ID colours and picked mattes; custom layers scoped
   to each source header.
-- **ReadGeo / WriteGeo**: native Alembic (Ogawa), USD, FBX and glTF / GLB import, and Alembic,
-  USD, FBX and .blend export; lights and cameras exchanged with Blender.
+- **ReadGeo / WriteGeo**: Alembic (Ogawa) read / write and FBX import are built in. USD read / write
+  (OpenUSD), glTF / GLB import and static FBX export (Assimp) are native in the studio Windows
+  build. Textured or lit USD, animated FBX and .blend files go through Blender, which also
+  exchanges lights and cameras.
 
 **Panels and workspace**
 
