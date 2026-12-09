@@ -5708,17 +5708,6 @@ static void nodePanelBody(App& app, UiState& ui, Node* n, bool* keepOpen) {
             shown.insert("input_first");
             shown.insert("input_last");
         }
-        for (auto& k : def->knobs) {
-            if (k.type != Knob::Divider) shown.insert(k.name);
-            if (k.type == Knob::Channels) {shown.insert(k.name + "_off");shown.insert(k.name+"_alpha");}  // Merge's A / B channel boxes
-        }
-        drawKnobs(c, *def, mainTabKey);
-        if (n->type == "Group") groupPanel(c, shown);
-        if (n->type == "Keyer") drawUserKnobs(c, shown);
-        if (mlnodes::isML(n)) {
-            drawMLPanel(app, ui, n);
-            shown.insert("ml");
-        }
         auto modeButton = [&](const char* label, const char* mode, const char* tip) {
             PickerState& pk = ui.picker;
             bool on = pk.active && pk.node == n->name && pk.mode == mode;
@@ -5745,10 +5734,11 @@ static void nodePanelBody(App& app, UiState& ui, Node* n, bool* keepOpen) {
         }
         for (auto& k : def->knobs) {
             if (k.type != Knob::Divider) shown.insert(k.name);
-            if (k.type == Knob::Channels) shown.insert(k.name + "_off");  // Merge's A / B channel boxes
+            if (k.type == Knob::Channels) {shown.insert(k.name + "_off");shown.insert(k.name+"_alpha");}  // Merge's A / B channel boxes
         }
         drawKnobs(c, *def, mainTabKey);
         if (n->type == "Group") groupPanel(c, shown);
+        if (n->type == "Keyer") drawUserKnobs(c, shown);
         if (mlnodes::isML(n)) {
             drawMLPanel(app, ui, n);
             shown.insert("ml");

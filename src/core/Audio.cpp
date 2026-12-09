@@ -5,6 +5,9 @@
 #include <cmath>
 #include <map>
 
+#if defined(_WIN32) && !defined(NOMINMAX)
+#define NOMINMAX  // miniaudio includes <windows.h>; keep std::min / std::max usable
+#endif
 #define MA_NO_ENCODING
 #define MA_NO_GENERATION
 #define MINIAUDIO_IMPLEMENTATION
