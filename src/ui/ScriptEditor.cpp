@@ -439,15 +439,13 @@ void drawScriptsMenu(App& app, UiState& ui) {
         else ui.openScriptEditor();
     }
     if (ImGui::MenuItem("Run Script File...", nullptr, false, !r.running()))
-        openFileDialog(ui, "Run a Python script", false, {".py"}, [&app, &ui](const std::string& p) {
-            ui.openScriptEditor();  // (its output)
+        openFileDialog(ui, "Run a Python script", false, {".py"}, [&app](const std::string& p) {
             ScriptRunner::instance().runFile(app, p);
         }, ScriptRunner::scriptDirs().front());
     if (ImGui::MenuItem("Stop Script", nullptr, false, r.running())) r.stop();
     ImGui::Separator();
     ScriptRunner& cb = ScriptRunner::callbacks();
     if (ImGui::MenuItem(cb.running() ? "Restart Callbacks (init.py)" : "Start Callbacks (init.py)")) {
-        ui.openScriptEditor();  // (its output)
         cb.restart(app);
     }
     if (ImGui::IsItemHovered())
@@ -487,7 +485,6 @@ void drawScriptsMenu(App& app, UiState& ui) {
         for (auto& f : files) {
             if (!any) any = true;
             if (ImGui::MenuItem((f.stem().string() + "##" + f.string()).c_str(), nullptr, false, !r.running())) {
-                ui.openScriptEditor();
                 r.runFile(app, f.string());
             }
             if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", f.string().c_str());

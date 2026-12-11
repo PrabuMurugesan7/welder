@@ -3366,7 +3366,7 @@ void userKnobManager(Ctx& c) {
     }
 }
 
-void groupPanel(Ctx& c, std::set<std::string>& shown) {
+void groupPanel(Ctx& c, std::set<std::string>& shown, bool managedOutput) {
     Node* n = c.node;
     shown.insert("knobs");
     shown.insert("gizmo");
@@ -3384,6 +3384,7 @@ void groupPanel(Ctx& c, std::set<std::string>& shown) {
         graphEnter(c.app, c.ui);
     }
     if (ImGui::IsItemHovered()) ImGui::SetTooltip("Show the nodes inside (Ctrl+Enter in the node graph)");
+    if (managedOutput) return;
     ImGui::SameLine();
     if (ImGui::Button("save as gizmo")) {
         std::string err;
@@ -5736,8 +5737,12 @@ static void nodePanelBody(App& app, UiState& ui, Node* n, bool* keepOpen) {
             if (k.type != Knob::Divider) shown.insert(k.name);
             if (k.type == Knob::Channels) {shown.insert(k.name + "_off");shown.insert(k.name+"_alpha");}  // Merge's A / B channel boxes
         }
-        drawKnobs(c, *def, mainTabKey);
-        if (n->type == "Group") groupPanel(c, shown);
+        const json* ayonData = n->type == "Group" ? findParam(n, "_ayon_container") : nullptr;
+        const std::string creator = ayonData && ayonData->is_object() ? ayonData->value("creator_identifier", std::string{}) : "";
+        const bool managedOutput = creator == "create_write_render" || creator == "create_write_prerender" ||
+                                   creator == "create_write_image";
+        if (!managedOutput) drawKnobs(c, *def, mainTabKey);
+        if (n->type == "Group") groupPanel(c, shown, managedOutput);
         if (n->type == "Keyer") drawUserKnobs(c, shown);
         if (mlnodes::isML(n)) {
             drawMLPanel(app, ui, n);
@@ -5821,6 +5826,17 @@ static void nodePanelBody(App& app, UiState& ui, Node* n, bool* keepOpen) {
     // Any params the schema doesn't know about.
     for (auto& [key, val] : n->params.data.items()) {
         if (shown.count(key)) continue;
+        if (key == "_ayon_container") {
+            // Display the AYON link without the knob editor or reset handler.
+            if (ImGui::TreeNode("AYON container (read-only)")) {
+                const std::string data = val.dump(2);
+                ImGui::PushTextWrapPos();
+                ImGui::TextUnformatted(data.c_str());
+                ImGui::PopTextWrapPos();
+                ImGui::TreePop();
+            }
+            continue;
+        }
         if (n->type == "Scene3D" && (key == "cards" || key == "points" || key.rfind("import_", 0) == 0 || key.find('/') != std::string::npos))
             continue;  // its cards and the imported data: the scene panel
         KnobDef k{key, key, Knob::Json, val, 0, 1, {}, ""};

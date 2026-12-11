@@ -2716,7 +2716,6 @@ int main(int argc, char** argv) {
         static bool buttonPressed = false;  // WELDER_TEST_PRESS_BUTTON=<node>:<label>, once the script is done
         if (!opt.runScript.empty() && !scriptStarted && callbacksReady) {
             scriptStarted = true;
-            ui.openScriptEditor();
             if (!ui::ScriptRunner::instance().runFile(app, opt.runScript) && opt.quitAfterScript) {
                 std::printf("SCRIPT could not start\n%s", ui::ScriptRunner::instance().output().c_str());
                 ui.requestQuit = true;

@@ -376,7 +376,6 @@ static void drawPythonMenuItems(App& app, UiState& ui, const ScriptRunner::MenuI
                 ImGui::EndMenu();
             }
         } else if (ImGui::MenuItem(item.label.c_str(), nullptr, false, !scripts.running())) {
-            ui.openScriptEditor();
             scripts.runCode(app, item.code, path + item.label);
         }
     }
@@ -2240,7 +2239,8 @@ static void drawMatchProject(App& app, UiState& ui) {
         // without the UI thread decoding a frame itself)
         if (first && !app.rendering() && !app.editsPending()) {
             app.matchArmed = false;  // only ever the first one
-            if (app.askMatchProject) {
+            // AYON-loaded media must keep the shot's project settings.
+            if (app.askMatchProject && !first->params.has("_ayon_container")) {
                 Offer x;
                 x.node = first->name;
                 x.file = fs::path(first->params.str("file", "")).filename().string();

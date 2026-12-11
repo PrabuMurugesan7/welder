@@ -20,6 +20,7 @@
 #include "Platform.h"
 #include "Process.h"
 #include "Schema.h"
+#include "../color/Color.h"
 #include "../io/ImageIO.h"
 #include "../nodes/Track.h"
 #include "stb_image_write.h"
@@ -352,6 +353,14 @@ json ScriptApi::call(const std::string& method, const json& p) {
     }
     if (method == "comp.set") {
         Comp& c = comp();
+        const bool setOcio = p.contains("ocio_config");
+        const std::string ocio = setOcio ? str(p, "ocio_config") : std::string();
+        if (setOcio) {
+            const auto config = ocio.empty() ? std::string(color::kDefaultConfig)
+                : ocio.starts_with("ocio://") ? ocio : c.resolvePath(ocio);
+            const auto error = color::configError(config);
+            if (!error.empty()) fail("ValueError", error);
+        }
         if (p.contains("first_frame")) c.firstFrame = num(p, "first_frame", c.firstFrame);
         if (p.contains("last_frame")) c.lastFrame = num(p, "last_frame", c.lastFrame);
         if (c.lastFrame < c.firstFrame) fail("ValueError", "last_frame is before first_frame");
@@ -360,6 +369,10 @@ json ScriptApi::call(const std::string& method, const json& p) {
         if (p.contains("height")) c.format.height = std::max(1, (int)num(p, "height", c.format.height));
         if (p.contains("pixel_aspect")) c.format.pixelAspect = num(p, "pixel_aspect", 1.0);
         if (p.contains("name")) c.project.name = str(p, "name");
+        if (setOcio) {
+            c.project.ocioConfig = ocio;
+            color::matchProjectSpaces(c);
+        }
         host_.changed(nullptr);
         return nullptr;
     }
